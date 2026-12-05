@@ -120,6 +120,17 @@ export function capitalise(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+// "Friday, Nov 13, 2026". Fridays are stored as UTC midnight of their date.
+export function formatFriday(d: Date): string {
+  return d.toLocaleDateString("en-US", {
+    weekday: "long",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 // "1st", "2nd", "13th", "22nd".
 export function ordinal(n: number): string {
   const lastTwo = n % 100;

@@ -4,23 +4,26 @@ import { prisma } from "@/lib/prisma";
 import { CREW_TIME_ZONE, latestAddBy, type CrewMember } from "@/lib/bompton";
 import { loadBomptonDataFromDb } from "@/lib/bompton-playlist-db";
 import { loadCrew } from "@/lib/crew";
-import { renderBlocks, type Block, type WrittenBody } from "@/lib/email-blocks";
+import {
+  formatFriday,
+  renderBlocks,
+  type Block,
+  type WrittenBody,
+} from "@/lib/email-blocks";
 import {
   renderFridayReminderEmail,
-  sendFridayReminderEmail,
+  sendAndRecordFridayReminderEmail,
   type FridayReminderEmailInput,
 } from "@/lib/friday-reminder-email";
 import { findLateAdders } from "@/lib/late-add-detection";
 import {
   renderLateAddEmail,
-  sendLateAddEmail,
+  sendAndRecordLateAddEmail,
   type LateAddEmailInput,
+  type OffenderListening,
 } from "@/lib/late-add-email";
-import {
-  appendRecentPlays,
-  summarizeListening,
-  type ListeningSummary,
-} from "@/lib/listening-history";
+import { isMissingTableError } from "@/lib/listening-archive";
+import { appendRecentPlays, summarizeListening } from "@/lib/listening-history";
 import { getRecentlyPlayed, type SpotifyPlaylistTrack } from "@/lib/spotify";
 import { displayCrewName } from "@/lib/spotify-user-names";
 
@@ -60,7 +63,7 @@ const TOP_ITEMS = 10;
 const EARLIER_EMAILS = 5;
 const DAY_MS = 24 * 60 * 60_000;
 
-const MISSING_TABLE =
+export const MISSING_TABLE =
   "ClaudeEmailRequest table doesn't exist yet. Visit /troubleshooting and click 'Initialize ClaudeEmailRequest table'.";
 
 export type Reply = { status: number; body: Record<string, unknown> };
@@ -71,6 +74,20 @@ function errorText(error: unknown): string {
 
 function toJson(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+}
+
+// A step whose failure is logged and otherwise ignored. Null when it failed.
+async function quietly<T>(
+  label: string,
+  run: () => Promise<T>,
+  context: Record<string, unknown> = {},
+): Promise<T | null> {
+  try {
+    return await run();
+  } catch (error) {
+    console.error(`[claude-email.${label}.failed]`, { ...context, message: errorText(error) });
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -110,6 +127,19 @@ function signature(id: string): string {
   return createHmac("sha256", secret).update(`claude-email:${id}`).digest("hex");
 }
 
+// Null when the link is good; otherwise what is wrong with it.
+export function claudeEmailLinkProblem(id: string, sig: string | null): string | null {
+  if (!sig) {
+    return "The link is missing its `sig` parameter — it was probably cut off when it was copied.";
+  }
+  const expected = Buffer.from(signature(id));
+  const given = Buffer.from(sig);
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    return "The link's signature doesn't match. It was edited or cut off, or NEXTAUTH_SECRET has changed since the email was asked for.";
+  }
+  return null;
+}
+
 // Requests still on their way: waiting for Claude, or being sent. A send
 // still "sending" after SEND_CUT_OFF_AFTER_MS was cut off, so it no longer
 // holds anything up; settleOverdueRequests marks it failed.
@@ -124,19 +154,6 @@ function inFlight(): Prisma.ClaudeEmailRequestWhereInput {
       },
     ],
   };
-}
-
-// Null when the link is good; otherwise what is wrong with it.
-export function claudeEmailLinkProblem(id: string, sig: string | null): string | null {
-  if (!sig) {
-    return "The link is missing its `sig` parameter — it was probably cut off when it was copied.";
-  }
-  const expected = Buffer.from(signature(id));
-  const given = Buffer.from(sig);
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-    return "The link's signature doesn't match. It was edited or cut off, or NEXTAUTH_SECRET has changed since the email was asked for.";
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -155,44 +172,21 @@ function formatLocal(date: Date): string {
   });
 }
 
-// Fridays are stored as UTC midnight of their date.
-function formatFriday(date: Date): string {
-  return date.toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    timeZone: "UTC",
-  });
-}
-
 // Saves Spotify's last 50 plays for a member to the play log, so what the
 // email reads is as fresh as Spotify allows. A failure leaves the log as it
 // was.
 export async function refreshRecentPlays(userId: string): Promise<void> {
-  try {
-    const recent = await getRecentlyPlayed(userId);
-    await appendRecentPlays(userId, recent.items ?? []);
-  } catch (error) {
-    console.error("[claude-email.refresh-plays.failed]", {
-      userId,
-      message: errorText(error),
-    });
-  }
+  await quietly(
+    "refresh-plays",
+    async () => {
+      const recent = await getRecentlyPlayed(userId);
+      await appendRecentPlays(userId, recent.items ?? []);
+    },
+    { userId },
+  );
 }
 
-// One piece of the fact sheet. A piece that can't be read is null, and the
-// email is written without it.
-async function piece<T>(label: string, read: () => Promise<T>): Promise<T | null> {
-  try {
-    return await read();
-  } catch (error) {
-    console.error("[claude-email.facts.failed]", { label, message: errorText(error) });
-    return null;
-  }
-}
-
-async function recentPlays(userId: string, take = RECENT_PLAYS): Promise<string[]> {
+async function recentPlays(userId: string, take: number): Promise<string[]> {
   const plays = await prisma.listeningPlay.findMany({
     where: { userId },
     orderBy: { playedAt: "desc" },
@@ -219,7 +213,22 @@ async function topList(userId: string, kind: string): Promise<string[]> {
   });
 }
 
-function listeningFacts(listening: ListeningSummary | null) {
+// A member's latest logged plays and top lists. A list that can't be read is
+// null, and the email is written without it.
+async function listeningLists(userId: string, plays: number) {
+  const [recent, tracks, artists] = await Promise.all([
+    quietly("facts", () => recentPlays(userId, plays), { userId, part: "recent plays" }),
+    quietly("facts", () => topList(userId, "top-tracks-short"), { userId, part: "top tracks" }),
+    quietly("facts", () => topList(userId, "top-artists-short"), { userId, part: "top artists" }),
+  ]);
+  return {
+    recentPlays: recent,
+    topTracksLastFourWeeks: tracks,
+    topArtistsLastFourWeeks: artists,
+  };
+}
+
+function listeningFacts(listening: OffenderListening | null) {
   if (!listening) return null;
   return {
     plays: listening.plays,
@@ -238,7 +247,6 @@ function addFacts(add: { title: string; artist: string; addedAt: Date } | null) 
 }
 
 async function lateAddFacts(input: LateAddEmailInput) {
-  const userId = input.offender.id;
   return {
     now: formatLocal(new Date()),
     season: input.bomptonYear,
@@ -253,13 +261,7 @@ async function lateAddFacts(input: LateAddEmailInput) {
     roastsThisSeasonCountingThisOne: input.roastNumber,
     lastAdd: addFacts(input.lastAdd),
     loggedSinceFirstMissedFriday: listeningFacts(input.listening),
-    recentPlays: await piece("recent plays", () => recentPlays(userId)),
-    topTracksLastFourWeeks: await piece("top tracks", () =>
-      topList(userId, "top-tracks-short"),
-    ),
-    topArtistsLastFourWeeks: await piece("top artists", () =>
-      topList(userId, "top-artists-short"),
-    ),
+    ...(await listeningLists(input.offender.id, RECENT_PLAYS)),
     playlistLinkOnFile: input.playlistUrl !== null,
   };
 }
@@ -274,19 +276,18 @@ async function fridayFacts(
   // One member at a time, so the Spotify calls don't burst.
   for (const member of crew) {
     await refreshRecentPlays(member.id);
+    const [week, lists] = await Promise.all([
+      quietly("facts", () => summarizeListening(member.id, weekAgo), {
+        userId: member.id,
+        part: "week of plays",
+      }),
+      listeningLists(member.id, 15),
+    ]);
     members.push({
       name: displayCrewName(member),
       lastAdd: addFacts(latestAddBy(member, seasonTracks)),
-      loggedLastSevenDays: listeningFacts(
-        await piece("week of plays", () => summarizeListening(member.id, weekAgo)),
-      ),
-      recentPlays: await piece("recent plays", () => recentPlays(member.id, 15)),
-      topTracksLastFourWeeks: await piece("top tracks", () =>
-        topList(member.id, "top-tracks-short"),
-      ),
-      topArtistsLastFourWeeks: await piece("top artists", () =>
-        topList(member.id, "top-artists-short"),
-      ),
+      loggedLastSevenDays: listeningFacts(week),
+      ...lists,
     });
   }
   return {
@@ -306,7 +307,7 @@ async function fridayFacts(
 // Asking.
 // ---------------------------------------------------------------------------
 
-export type EmailToWrite =
+type EmailToWrite =
   | { kind: "late-add"; input: LateAddEmailInput }
   | {
       kind: "friday";
@@ -315,13 +316,12 @@ export type EmailToWrite =
       seasonTracks: SpotifyPlaylistTrack[];
     };
 
-export type AskResult =
-  | { asked: true; requestId: string }
-  | { asked: false; reason: string };
+type AskResult = { asked: true; requestId: string } | { asked: false; reason: string };
 
 // Saves the request and fires the task. When it can't (`asked: false`), the
-// caller sends the pre-written email at once, as it always did. A test
-// (`preview`) is written and kept, and sent to nobody.
+// caller sends the pre-written email at once, as it always did. When Claude is
+// already writing this email for an earlier check, that request is the answer.
+// A test (`preview`) is written and kept, and sent to nobody.
 export async function askClaudeToWrite(
   email: EmailToWrite,
   { preview = false }: { preview?: boolean } = {},
@@ -370,9 +370,8 @@ export async function askClaudeToWrite(
         where: {
           ...inFlight(),
           kind: email.kind,
-          ...(email.kind === "late-add"
-            ? { userId: request.userId }
-            : { weekOf: request.weekOf }),
+          userId: request.userId,
+          weekOf: request.weekOf,
         },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         select: { id: true },
@@ -393,7 +392,7 @@ export async function askClaudeToWrite(
   } catch (error) {
     const message = errorText(error);
     console.error("[claude-email.create.failed]", { kind: email.kind, message });
-    const reason = /does not exist/i.test(message)
+    const reason = isMissingTableError(error)
       ? MISSING_TABLE
       : `Couldn't save the request for Claude: ${message}. Check DATABASE_URL.`;
     // The caller sends the pre-written email now, so this one must not wait.
@@ -401,60 +400,51 @@ export async function askClaudeToWrite(
     return { asked: false, reason };
   }
 
-  const link = `${baseUrl}/api/claude-email/${request.id}?sig=${signature(request.id)}`;
-  let refusal: string | null = null;
-  let sessionUrl: string | null = null;
+  const { id, personaKey } = request;
+  // The caller sends the pre-written email now, so the request is settled.
+  const refuse = async (reason: string): Promise<AskResult> => {
+    console.error("[claude-email.fire.refused]", { id, reason });
+    await settle(id, { status: "refused", note: reason });
+    return { asked: false, reason };
+  };
+  let response: Response;
   try {
-    const response = await fetch(config.url, {
+    response = await fetch(config.url, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.token}`,
         "Content-Type": "application/json",
         ...FIRE_HEADERS,
       },
-      body: JSON.stringify({ text: link }),
+      body: JSON.stringify({
+        text: `${baseUrl}/api/claude-email/${id}?sig=${signature(id)}`,
+      }),
       signal: AbortSignal.timeout(FIRE_TIMEOUT_MS),
     });
-    if (response.ok) {
-      const body = (await response.json().catch(() => null)) as {
-        claude_code_session_url?: unknown;
-      } | null;
-      const url = body?.claude_code_session_url;
-      if (typeof url === "string" && url.startsWith("https://claude.ai/")) {
-        sessionUrl = url;
-      }
-    } else {
-      const detail = (await response.text().catch(() => "")).slice(0, 300);
-      refusal = `The scheduled task's API trigger refused (HTTP ${response.status})${detail ? `: ${detail}` : ""}. A 429 is most likely the Claude plan's usage limit; a 401 or 404 means CLAUDE_EMAIL_FIRE_TOKEN or CLAUDE_EMAIL_FIRE_URL is wrong.`;
-    }
   } catch (error) {
-    refusal = `Couldn't reach the scheduled task's API trigger: ${errorText(error)}. Check CLAUDE_EMAIL_FIRE_URL.`;
+    return refuse(
+      `Couldn't reach the scheduled task's API trigger: ${errorText(error)}. Check CLAUDE_EMAIL_FIRE_URL.`,
+    );
   }
-
-  try {
-    await prisma.claudeEmailRequest.update({
-      where: { id: request.id },
-      data: refusal
-        ? { status: "refused", note: refusal, settledAt: new Date() }
-        : { sessionUrl },
-    });
-  } catch (error) {
-    console.error("[claude-email.record-fire.failed]", {
-      id: request.id,
-      message: errorText(error),
-    });
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).slice(0, 300);
+    return refuse(
+      `The scheduled task's API trigger refused (HTTP ${response.status})${detail ? `: ${detail}` : ""}. A 429 is most likely the Claude plan's usage limit; a 401 or 404 means CLAUDE_EMAIL_FIRE_TOKEN or CLAUDE_EMAIL_FIRE_URL is wrong.`,
+    );
   }
-  if (refusal) {
-    console.error("[claude-email.fire.refused]", { id: request.id, refusal });
-    return { asked: false, reason: refusal };
+  const answer = (await response.json().catch(() => null)) as {
+    claude_code_session_url?: unknown;
+  } | null;
+  const sessionUrl = answer?.claude_code_session_url;
+  if (typeof sessionUrl === "string" && sessionUrl.startsWith("https://claude.ai/")) {
+    await quietly(
+      "record-session",
+      () => prisma.claudeEmailRequest.update({ where: { id }, data: { sessionUrl } }),
+      { id },
+    );
   }
-  console.log("[claude-email.asked]", {
-    id: request.id,
-    kind: email.kind,
-    personaKey: request.personaKey,
-    preview,
-  });
-  return { asked: true, requestId: request.id };
+  console.log("[claude-email.asked]", { id, kind: email.kind, personaKey, preview });
+  return { asked: true, requestId: id };
 }
 
 // Late-add roasts Claude is still writing, by offender: an offender with one
@@ -462,63 +452,38 @@ export async function askClaudeToWrite(
 export async function lateAddRoastsInFlight(): Promise<
   Map<string, { personaKey: string; askedAt: Date }>
 > {
-  const roasts = new Map<string, { personaKey: string; askedAt: Date }>();
-  try {
-    const rows = await prisma.claudeEmailRequest.findMany({
+  const rows = await prisma.claudeEmailRequest
+    .findMany({
       where: { ...inFlight(), kind: "late-add" },
       select: { userId: true, personaKey: true, createdAt: true },
-    });
-    for (const row of rows) {
-      if (row.userId) {
-        roasts.set(row.userId, { personaKey: row.personaKey, askedAt: row.createdAt });
+    })
+    .catch((error: unknown) => {
+      if (!isMissingTableError(error)) {
+        console.error("[claude-email.in-flight.failed]", { message: errorText(error) });
       }
-    }
-  } catch (error) {
-    const message = errorText(error);
-    if (!/does not exist/i.test(message)) {
-      console.error("[claude-email.in-flight.failed]", { message });
+      return [];
+    });
+  const roasts = new Map<string, { personaKey: string; askedAt: Date }>();
+  for (const row of rows) {
+    if (row.userId) {
+      roasts.set(row.userId, { personaKey: row.personaKey, askedAt: row.createdAt });
     }
   }
   return roasts;
-}
-
-// Whether Claude is still writing the reminder for this Friday.
-export async function fridayReminderInFlight(weekOf: Date): Promise<boolean> {
-  try {
-    const row = await prisma.claudeEmailRequest.findFirst({
-      where: { ...inFlight(), kind: "friday", weekOf },
-      select: { id: true },
-    });
-    return row !== null;
-  } catch (error) {
-    const message = errorText(error);
-    if (!/does not exist/i.test(message)) {
-      console.error("[claude-email.in-flight.failed]", { message });
-    }
-    return false;
-  }
 }
 
 // ---------------------------------------------------------------------------
 // The session's side: reading the request, and sending the email back.
 // ---------------------------------------------------------------------------
 
-function reviveLateAddInput(raw: Prisma.JsonValue): LateAddEmailInput {
-  const i = raw as unknown as LateAddEmailInput;
-  return {
-    ...i,
-    missedFridays: i.missedFridays.map((d) => new Date(d)),
-    lastAdd: i.lastAdd && { ...i.lastAdd, addedAt: new Date(i.lastAdd.addedAt) },
-    listening: i.listening && {
-      ...i.listening,
-      lastPlayed: { ...i.listening.lastPlayed, at: new Date(i.listening.lastPlayed.at) },
-    },
-  };
-}
+// A stored email input. JSON keeps its dates as ISO strings; these turn back
+// into Dates.
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 
-function reviveFridayInput(raw: Prisma.JsonValue): FridayReminderEmailInput {
-  const i = raw as unknown as FridayReminderEmailInput;
-  return { ...i, fridayDate: new Date(i.fridayDate) };
+function revive<T>(raw: Prisma.JsonValue): T {
+  return JSON.parse(JSON.stringify(raw), (_key, value: unknown) =>
+    typeof value === "string" && ISO_DATE.test(value) ? new Date(value) : value,
+  ) as T;
 }
 
 // A written body as plain text, the button shown as its label.
@@ -552,11 +517,12 @@ export async function claudeEmailBrief(id: string): Promise<Reply> {
   if (!request) return notFound(id);
   if (request.status !== "waiting") return settledAlready(request);
 
+  // For a roast, the last ones to this person; Friday rows have no userId.
   const earlier = await prisma.claudeEmailRequest.findMany({
     where: {
       kind: request.kind,
       status: { in: ["sent", "previewed"] },
-      ...(request.kind === "late-add" ? { userId: request.userId } : {}),
+      userId: request.userId,
     },
     orderBy: { createdAt: "desc" },
     take: EARLIER_EMAILS * 2,
@@ -564,8 +530,8 @@ export async function claudeEmailBrief(id: string): Promise<Reply> {
   });
   const prewritten =
     request.kind === "late-add"
-      ? renderLateAddEmail(reviveLateAddInput(request.input)).text
-      : renderFridayReminderEmail(reviveFridayInput(request.input)).text;
+      ? renderLateAddEmail(revive<LateAddEmailInput>(request.input)).text
+      : renderFridayReminderEmail(revive<FridayReminderEmailInput>(request.input)).text;
 
   return {
     status: 200,
@@ -598,10 +564,14 @@ const LIMITS = {
   total: 6000,
 };
 
+// A bare domain counts too: mail apps turn it into a link.
+const LINK =
+  /https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|co|ca|fm|me|app|dev|ly|gg|tv|uk|us)\b/i;
+
 // Whether a posted body is one the app will send. Checks the shape and the
 // limits only: whether it is funny, true and kind enough is the session's
 // job (docs/claude-emails.md).
-export function checkWrittenBody(
+function checkWrittenBody(
   payload: unknown,
 ): { ok: true; written: WrittenBody } | { ok: false; problems: string[] } {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -660,10 +630,7 @@ export function checkWrittenBody(
     problems.push(`The email needs exactly one {"button": "label"} block (the playlist link); it has ${buttons}.`);
   }
   if (headline !== undefined) text(headline, "`headline`", LIMITS.headline);
-  // A bare domain counts too: mail apps turn it into a link.
-  const link =
-    /https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|co|ca|fm|me|app|dev|ly|gg|tv|uk|us)\b/i;
-  if (texts.some((t) => link.test(t))) {
+  if (texts.some((t) => LINK.test(t))) {
     problems.push("No links in the text: the button is the only link, and the app adds it.");
   }
   const total = texts.reduce((sum, t) => sum + t.length, 0);
@@ -699,107 +666,66 @@ async function noLongerDue(
   request: ClaudeEmailRequest,
   offenders?: ReadonlySet<string>,
 ): Promise<string | null> {
-  try {
-    if (request.kind === "friday") {
-      const sent = await prisma.fridayReminderNotification.findFirst({
-        where: { weekOf: request.weekOf ?? undefined, resendId: { not: null } },
+  const reason = await quietly(
+    "still-due",
+    async () => {
+      if (request.kind === "friday") {
+        const sent = await prisma.fridayReminderNotification.findFirst({
+          where: { weekOf: request.weekOf ?? undefined, resendId: { not: null } },
+          select: { id: true },
+        });
+        return sent ? "this Friday's reminder had gone out already" : null;
+      }
+      const roasted = await prisma.lateAddNotification.findFirst({
+        where: { userId: request.userId ?? "", sentAt: { gte: request.createdAt } },
         select: { id: true },
       });
-      return sent ? "this Friday's reminder had gone out already" : null;
-    }
-    const roasted = await prisma.lateAddNotification.findFirst({
-      where: { userId: request.userId ?? "", sentAt: { gte: request.createdAt } },
-      select: { id: true },
-    });
-    if (roasted) return "they had been sent a roast since";
-    let behind = offenders;
-    if (!behind) {
-      const [crew, data] = await Promise.all([loadCrew(), loadBomptonDataFromDb()]);
-      behind = new Set(findLateAdders(data, crew).offenders.map((o) => o.member.id));
-    }
-    return behind.has(request.userId ?? "") ? null : "they had caught up";
-  } catch (error) {
-    console.error("[claude-email.still-due.failed]", {
-      id: request.id,
-      message: errorText(error),
-    });
-    return null;
-  }
+      if (roasted) return "they had been sent a roast since";
+      let behind = offenders;
+      if (!behind) {
+        const [crew, data] = await Promise.all([loadCrew(), loadBomptonDataFromDb()]);
+        behind = new Set(findLateAdders(data, crew).offenders.map((o) => o.member.id));
+      }
+      return behind.has(request.userId ?? "") ? null : "they had caught up";
+    },
+    { id: request.id },
+  );
+  return reason ?? null;
 }
 
-async function settle(
-  id: string,
-  data: Prisma.ClaudeEmailRequestUpdateInput,
-): Promise<void> {
-  try {
-    await prisma.claudeEmailRequest.update({
-      where: { id },
-      data: { ...data, settledAt: new Date() },
-    });
-  } catch (error) {
-    console.error("[claude-email.settle.failed]", { id, message: errorText(error) });
-  }
-}
-
-// A row write after the email has gone out. Failing it must not report the
-// send as failed.
-async function record(label: string, write: () => Promise<unknown>): Promise<void> {
-  try {
-    await write();
-  } catch (error) {
-    console.error("[claude-email.record.failed]", { label, message: errorText(error) });
-  }
+async function settle(id: string, data: Prisma.ClaudeEmailRequestUpdateInput): Promise<void> {
+  await quietly(
+    "settle",
+    () =>
+      prisma.claudeEmailRequest.update({
+        where: { id },
+        data: { ...data, settledAt: new Date() },
+      }),
+    { id },
+  );
 }
 
 // Sends a claimed request's email: Claude's body when `written` is given, the
-// persona's own otherwise. Recorded in LateAddNotification or
-// FridayReminderNotification with the same rows the direct sends write, so
-// the cooldown, the weekly dedupe and the rotation all see it.
+// persona's own otherwise. Recorded like any other send, so the cooldown, the
+// weekly dedupe and the rotation all see it.
 async function sendFor(
   request: ClaudeEmailRequest,
   written: WrittenBody | null,
   note: string | null,
 ): Promise<{ ok: true; resendId: string | null } | { ok: false; error: string }> {
-  const isLateAdd = request.kind === "late-add";
-  const lateAdd = isLateAdd ? reviveLateAddInput(request.input) : null;
-  const friday = isLateAdd ? null : reviveFridayInput(request.input);
+  const body = written ?? undefined;
+  const writtenJson = written ? { written: toJson(written) } : {};
   try {
-    let resendId: string | null;
-    if (lateAdd) {
-      const result = await sendLateAddEmail(lateAdd, written ?? undefined);
-      resendId = result.resendId;
-      await record("late-add", () =>
-        prisma.lateAddNotification.create({
-          data: {
-            userId: lateAdd.offender.id,
-            bomptonYear: lateAdd.bomptonYear,
-            weeksBehind: lateAdd.weeksBehind,
-            missedFridays: lateAdd.missedFridays.map((d) => d.toISOString()),
-            ccEmails: result.ccEmails,
-            emailSubject: result.subject,
-            resendId,
-          },
-        }),
-      );
-    } else {
-      const input = friday as FridayReminderEmailInput;
-      const result = await sendFridayReminderEmail(input, written ?? undefined);
-      resendId = result.resendId;
-      await record("friday", () =>
-        prisma.fridayReminderNotification.create({
-          data: {
-            bomptonYear: input.bomptonYear,
-            weekOf: input.fridayDate,
-            personaKey: result.personaKey,
-            recipients: result.recipients,
-            resendId,
-          },
-        }),
-      );
-    }
+    const { resendId } =
+      request.kind === "late-add"
+        ? await sendAndRecordLateAddEmail(revive<LateAddEmailInput>(request.input), body)
+        : await sendAndRecordFridayReminderEmail(
+            revive<FridayReminderEmailInput>(request.input),
+            body,
+          );
     await settle(request.id, {
       status: written ? "sent" : "fallback",
-      ...(written ? { written: toJson(written) } : {}),
+      ...writtenJson,
       note,
       resendId,
     });
@@ -808,32 +734,9 @@ async function sendFor(
   } catch (error) {
     const message = errorText(error);
     console.error("[claude-email.send.failed]", { id: request.id, message });
-    await record("send failure", () =>
-      lateAdd
-        ? prisma.lateAddNotification.create({
-            data: {
-              userId: lateAdd.offender.id,
-              bomptonYear: lateAdd.bomptonYear,
-              weeksBehind: lateAdd.weeksBehind,
-              missedFridays: lateAdd.missedFridays.map((d) => d.toISOString()),
-              ccEmails: [],
-              emailSubject: "(failed to send)",
-              errorMessage: message,
-            },
-          })
-        : prisma.fridayReminderNotification.create({
-            data: {
-              bomptonYear: (friday as FridayReminderEmailInput).bomptonYear,
-              weekOf: (friday as FridayReminderEmailInput).fridayDate,
-              personaKey: "(failed to send)",
-              recipients: (friday as FridayReminderEmailInput).recipients,
-              errorMessage: message,
-            },
-          }),
-    );
     await settle(request.id, {
       status: "failed",
-      ...(written ? { written: toJson(written) } : {}),
+      ...writtenJson,
       note: `${note ? `${note} ` : ""}The send failed: ${message}`,
     });
     return { ok: false, error: message };
@@ -847,14 +750,9 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
   if (!request) return notFound(id);
   if (request.status !== "waiting") return settledAlready(request);
 
-  const giveUpText =
-    payload && typeof payload === "object"
-      ? (payload as { giveUp?: unknown }).giveUp
-      : undefined;
+  const giveUpText = (payload as { giveUp?: unknown } | null)?.giveUp;
   const giveUp =
-    typeof giveUpText === "string" && giveUpText.trim()
-      ? giveUpText.trim().slice(0, 300)
-      : null;
+    typeof giveUpText === "string" ? giveUpText.trim().slice(0, 300) || null : null;
   let written: WrittenBody | null = null;
   if (giveUp === null) {
     const check = checkWrittenBody(payload);
@@ -878,13 +776,10 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
     return settledAlready(now ?? request);
   }
   const note = giveUp ? `Claude gave up: ${giveUp}` : null;
+  const writtenJson = written ? { written: toJson(written) } : {};
 
   if (request.preview) {
-    await settle(id, {
-      status: "previewed",
-      ...(written ? { written: toJson(written) } : {}),
-      note,
-    });
+    await settle(id, { status: "previewed", ...writtenJson, note });
     return {
       status: 200,
       body: {
@@ -899,16 +794,12 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
   if (stale) {
     await settle(id, {
       status: "expired",
-      ...(written ? { written: toJson(written) } : {}),
+      ...writtenJson,
       note: `Claude answered, but ${stale}, so nothing was sent.`,
     });
     return {
       status: 200,
-      body: {
-        ok: true,
-        status: "expired",
-        message: `Not sent: ${stale}. Nothing more to do.`,
-      },
+      body: { ok: true, status: "expired", message: `Not sent: ${stale}. Nothing more to do.` },
     };
   }
 
@@ -942,31 +833,29 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
 export async function settleOverdueRequests(
   currentOffenders: ReadonlySet<string>,
 ): Promise<void> {
+  const now = Date.now();
   let overdue: ClaudeEmailRequest[];
   try {
-    const now = Date.now();
-    await prisma.claudeEmailRequest.updateMany({
-      where: {
-        status: "sending",
-        claimedAt: { lt: new Date(now - SEND_CUT_OFF_AFTER_MS) },
-      },
-      data: {
-        status: "failed",
-        note: "The send was cut off partway (the function was stopped), so it may or may not have gone out: check the Resend log.",
-        settledAt: new Date(now),
-      },
-    });
-    overdue = await prisma.claudeEmailRequest.findMany({
-      where: {
-        status: "waiting",
-        createdAt: { lt: new Date(now - ANSWER_WITHIN_MS) },
-      },
-      orderBy: { createdAt: "asc" },
-    });
+    [, overdue] = await Promise.all([
+      prisma.claudeEmailRequest.updateMany({
+        where: {
+          status: "sending",
+          claimedAt: { lt: new Date(now - SEND_CUT_OFF_AFTER_MS) },
+        },
+        data: {
+          status: "failed",
+          note: "The send was cut off partway (the function was stopped), so it may or may not have gone out: check the Resend log.",
+          settledAt: new Date(now),
+        },
+      }),
+      prisma.claudeEmailRequest.findMany({
+        where: { status: "waiting", createdAt: { lt: new Date(now - ANSWER_WITHIN_MS) } },
+        orderBy: { createdAt: "asc" },
+      }),
+    ]);
   } catch (error) {
-    const message = errorText(error);
-    if (!/does not exist/i.test(message)) {
-      console.error("[claude-email.overdue.failed]", { message });
+    if (!isMissingTableError(error)) {
+      console.error("[claude-email.overdue.failed]", { message: errorText(error) });
     }
     return;
   }
@@ -1006,7 +895,6 @@ export async function recentClaudeEmailRequests(take = 10) {
       sessionUrl: true,
       written: true,
       note: true,
-      settledAt: true,
     },
   });
 }

@@ -19,7 +19,7 @@ import {
   LATE_ADD_PERSONA_KEYS,
   LateAddEmailConfigError,
   LateAddEmailSendError,
-  sendLateAddEmail,
+  sendAndRecordLateAddEmail,
   type LateAddEmailInput,
 } from "@/lib/late-add-email";
 import { summarizeListening } from "@/lib/listening-history";
@@ -369,29 +369,8 @@ export async function runLateAddNotifications({
         // Couldn't ask: the pre-written roast goes out now, as it always did.
         claudeNote = asked.reason;
       }
-      const result = await sendLateAddEmail(input);
+      const result = await sendAndRecordLateAddEmail(input);
       personaHistory.set(personaKey, Date.now());
-      try {
-        await prisma.lateAddNotification.create({
-          data: {
-            userId: offender.member.id,
-            bomptonYear: CURRENT_BOMPTON_YEAR,
-            weeksBehind: offender.weeksBehind,
-            missedFridays: offender.missedFridays.map((d) => d.toISOString()),
-            ccEmails: result.ccEmails,
-            emailSubject: result.subject,
-            resendId: result.resendId,
-          },
-        });
-      } catch (dbError) {
-        console.error("[late-add-notifications.record.failed]", {
-          callerId,
-          userId: offender.member.id,
-          resendId: result.resendId,
-          message:
-            dbError instanceof Error ? dbError.message : String(dbError),
-        });
-      }
       outcomes.push({
         userId: offender.member.id,
         userLabel,
@@ -425,26 +404,6 @@ export async function runLateAddNotifications({
         error instanceof LateAddEmailSendError ? error.status : 0;
       const errBody =
         error instanceof LateAddEmailSendError ? error.body : "";
-      try {
-        await prisma.lateAddNotification.create({
-          data: {
-            userId: offender.member.id,
-            bomptonYear: CURRENT_BOMPTON_YEAR,
-            weeksBehind: offender.weeksBehind,
-            missedFridays: offender.missedFridays.map((d) => d.toISOString()),
-            ccEmails: [],
-            emailSubject: "(failed to send)",
-            errorMessage: `${name}: ${message}`,
-          },
-        });
-      } catch (dbError) {
-        console.error("[late-add-notifications.record-failure.failed]", {
-          callerId,
-          userId: offender.member.id,
-          message:
-            dbError instanceof Error ? dbError.message : String(dbError),
-        });
-      }
       console.error("[late-add-notifications.send.failed]", {
         callerId,
         userId: offender.member.id,

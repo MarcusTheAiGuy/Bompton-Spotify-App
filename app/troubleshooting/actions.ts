@@ -503,14 +503,15 @@ export async function initListeningPlayTable(): Promise<InitListeningPlayTableRe
   }
 }
 
-export type InitClaudeEmailRequestTableResult =
+// What an action behind a MessageActionButton answers: one line either way.
+export type MessageActionResult =
   | { ok: true; message: string }
   | { ok: false; error: string };
 
 // Backs the Claude-written reminder emails (lib/claude-email.ts). One row per
 // email Claude is asked for. Without it the app can't ask, so every email
 // goes out pre-written, as before. Idempotent — safe to click twice.
-export async function initClaudeEmailRequestTable(): Promise<InitClaudeEmailRequestTableResult> {
+export async function initClaudeEmailRequestTable(): Promise<MessageActionResult> {
   const session = await auth();
   if (!session?.user) {
     return {
@@ -564,14 +565,10 @@ export async function initClaudeEmailRequestTable(): Promise<InitClaudeEmailRequ
   }
 }
 
-export type AskClaudeForTestRoastResult =
-  | { ok: true; message: string }
-  | { ok: false; error: string };
-
 // Asks the Claude scheduled task to write the roast of whoever is behind (by
 // even a day), as if it were due. What comes back is listed on this page and
 // sent to nobody, so the set-up can be checked without emailing the crew.
-export async function askClaudeForTestRoast(): Promise<AskClaudeForTestRoastResult> {
+export async function askClaudeForTestRoast(): Promise<MessageActionResult> {
   const session = await auth();
   if (!session?.user?.id) {
     return {
@@ -597,7 +594,8 @@ export async function askClaudeForTestRoast(): Promise<AskClaudeForTestRoastResu
       message: `Asked Claude for a test roast of ${asked.userLabel}. It takes a few minutes; reload this page to see it under "Claude-written emails". Nothing will be sent.`,
     };
   }
-  const failed = outcomes.find((o) => o.error);
+  // Not an earlier offender's missing email: why this test couldn't ask.
+  const failed = outcomes.find((o) => o.status === "config-error");
   return {
     ok: false,
     error: failed?.error

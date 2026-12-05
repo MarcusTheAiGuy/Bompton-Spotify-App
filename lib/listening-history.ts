@@ -1,3 +1,4 @@
+import type { OffenderListening } from "@/lib/late-add-email";
 import { prisma } from "@/lib/prisma";
 import type { SpotifyRecentlyPlayedItem } from "@/lib/spotify";
 
@@ -11,13 +12,6 @@ function isMissingTableError(error: unknown): boolean {
   return /does not exist/i.test(message);
 }
 
-export type ListeningSummary = {
-  plays: number;
-  topArtist: { name: string; plays: number };
-  topTrack: { title: string; artist: string; plays: number };
-  lastPlayed: { title: string; artist: string; at: Date };
-};
-
 // What the app has logged someone playing since `since`: how many plays,
 // their most-played artist and track, and the last thing they played. Null
 // when it has logged nothing. The log only ever holds part of what someone
@@ -25,7 +19,7 @@ export type ListeningSummary = {
 export async function summarizeListening(
   userId: string,
   since: Date,
-): Promise<ListeningSummary | null> {
+): Promise<OffenderListening | null> {
   const plays = await prisma.listeningPlay.findMany({
     where: { userId, playedAt: { gte: since } },
     select: { trackName: true, trackArtist: true, playedAt: true },

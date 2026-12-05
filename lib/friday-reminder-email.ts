@@ -1,10 +1,12 @@
 import {
   count,
+  formatFriday,
   ordinal,
   renderBlocks,
   type Block,
   type WrittenBody,
 } from "@/lib/email-blocks";
+import { prisma } from "@/lib/prisma";
 
 const RESEND_API = "https://api.resend.com/emails";
 
@@ -54,49 +56,33 @@ export type RenderedFridayReminderEmail = {
   html: string;
 };
 
+// The email this Friday's persona writes for this input, without sending it.
 // A scheduled one-off pinned to this exact Friday wins over the rotation.
-function personaFor(
-  input: Pick<FridayReminderEmailInput, "fridayDate" | "personaIndex">,
-): Persona {
-  return (
+// With `body`, the body is one Claude wrote (lib/claude-email.ts), laid out
+// like any block-written persona under the persona's own subject.
+export function renderFridayReminderEmail(
+  input: FridayReminderEmailInput,
+  body?: WrittenBody,
+): RenderedFridayReminderEmail {
+  const chosen =
     scheduledPersonaFor(input.fridayDate) ??
     PERSONAS[
       ((input.personaIndex % PERSONAS.length) + PERSONAS.length) %
         PERSONAS.length
-    ]
-  );
-}
-
-// The email this Friday's persona writes for this input, without sending it.
-export function renderFridayReminderEmail(
-  input: FridayReminderEmailInput,
-): RenderedFridayReminderEmail {
-  const persona = personaFor(input);
+    ];
+  const persona = body
+    ? written({
+        key: chosen.key,
+        subject: chosen.subject,
+        headline: body.headline ? () => body.headline as string : undefined,
+        body: () => body.blocks,
+      })
+    : chosen;
   return {
     personaKey: persona.key,
     subject: persona.subject(input),
     text: persona.text(input),
     html: persona.html(input),
-  };
-}
-
-// This Friday's persona's subject over a body Claude wrote, laid out like
-// every other Friday reminder.
-export function renderWrittenFridayEmail(
-  input: FridayReminderEmailInput,
-  written: WrittenBody,
-): RenderedFridayReminderEmail {
-  const persona = personaFor(input);
-  const subject = persona.subject(input);
-  const body = renderBlocks(written.blocks, {
-    text: (label) => renderPlaylistLineText(input, label),
-    html: (label) => renderPlaylistButton(input, label),
-  });
-  return {
-    personaKey: persona.key,
-    subject,
-    text: body.text,
-    html: wrapHtml(escapeHtml(written.headline ?? subject), body.html),
   };
 }
 
@@ -113,11 +99,11 @@ export type FridayReminderEmailResult = {
 // whole crew (everyone on the To: line), not a targeted per-offender send.
 // Throws FridayReminderEmailConfigError when RESEND_API_KEY /
 // RESEND_FROM_EMAIL are missing so the caller's error message names
-// exactly what to fix. With `written`, the body is the one Claude wrote
-// instead of the persona's own.
+// exactly what to fix. With `body`, the body is the one Claude wrote instead
+// of the persona's own.
 export async function sendFridayReminderEmail(
   input: FridayReminderEmailInput,
-  written?: WrittenBody,
+  body?: WrittenBody,
 ): Promise<FridayReminderEmailResult> {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) {
@@ -141,9 +127,10 @@ export async function sendFridayReminderEmail(
     );
   }
 
-  const { personaKey, subject, text, html } = written
-    ? renderWrittenFridayEmail(input, written)
-    : renderFridayReminderEmail(input);
+  const { personaKey, subject, text, html } = renderFridayReminderEmail(
+    input,
+    body,
+  );
 
   const response = await fetch(RESEND_API, {
     method: "POST",
@@ -183,6 +170,59 @@ export async function sendFridayReminderEmail(
     recipients,
     personaKey,
   };
+}
+
+// Sends the reminder and records the attempt in FridayReminderNotification,
+// which the weekly dedupe and the rotation read. A config error is rethrown
+// with no row, since nothing was attempted. Any other failure is recorded with
+// no resendId, so the dedupe ignores it and the week can be retried, then
+// rethrown.
+export async function sendAndRecordFridayReminderEmail(
+  input: FridayReminderEmailInput,
+  body?: WrittenBody,
+): Promise<FridayReminderEmailResult> {
+  let result: FridayReminderEmailResult;
+  try {
+    result = await sendFridayReminderEmail(input, body);
+  } catch (error) {
+    if (!(error instanceof FridayReminderEmailConfigError)) {
+      const name = error instanceof Error ? error.name : "UnknownError";
+      const message = error instanceof Error ? error.message : String(error);
+      await prisma.fridayReminderNotification
+        .create({
+          data: {
+            bomptonYear: input.bomptonYear,
+            weekOf: input.fridayDate,
+            personaKey: "(failed to send)",
+            recipients: input.recipients,
+            errorMessage: `${name}: ${message}`,
+          },
+        })
+        .catch((dbError: unknown) =>
+          console.error("[friday-reminder.record-failure.failed]", {
+            message: dbError instanceof Error ? dbError.message : String(dbError),
+          }),
+        );
+    }
+    throw error;
+  }
+  await prisma.fridayReminderNotification
+    .create({
+      data: {
+        bomptonYear: input.bomptonYear,
+        weekOf: input.fridayDate,
+        personaKey: result.personaKey,
+        recipients: result.recipients,
+        resendId: result.resendId,
+      },
+    })
+    .catch((dbError: unknown) =>
+      console.error("[friday-reminder.record.failed]", {
+        resendId: result.resendId,
+        message: dbError instanceof Error ? dbError.message : String(dbError),
+      }),
+    );
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,16 +1680,6 @@ function wrapHtml(headline: string, innerHtml: string): string {
     </div>
   </body>
 </html>`;
-}
-
-function formatFriday(d: Date): string {
-  return d.toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    timeZone: "UTC",
-  });
 }
 
 function escapeHtml(s: string): string {

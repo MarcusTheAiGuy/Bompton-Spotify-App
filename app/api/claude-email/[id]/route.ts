@@ -3,8 +3,10 @@ import {
   claudeEmailBrief,
   claudeEmailLinkProblem,
   deliverClaudeEmail,
+  MISSING_TABLE,
   type Reply,
 } from "@/lib/claude-email";
+import { isMissingTableError } from "@/lib/listening-archive";
 
 export const dynamic = "force-dynamic";
 // Sending the email is one Resend call; this is headroom, not a need.
@@ -46,8 +48,8 @@ async function handle(
       {
         ok: false,
         error: name,
-        message: /does not exist/i.test(message)
-          ? "ClaudeEmailRequest table doesn't exist yet. Visit /troubleshooting and click 'Initialize ClaudeEmailRequest table'."
+        message: isMissingTableError(error)
+          ? MISSING_TABLE
           : `${message}. Check DATABASE_URL and the Vercel logs.`,
       },
       { status: 500 },

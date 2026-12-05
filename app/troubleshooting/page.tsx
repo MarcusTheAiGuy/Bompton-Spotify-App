@@ -7,6 +7,7 @@ import {
   writtenText,
 } from "@/lib/claude-email";
 import { loadCrew } from "@/lib/crew";
+import { isMissingTableError } from "@/lib/listening-archive";
 import { FRIDAY_REMINDER_PERSONA_KEYS } from "@/lib/friday-reminder-email";
 import { LATE_ADD_PERSONA_KEYS } from "@/lib/late-add-email";
 import {
@@ -16,10 +17,13 @@ import {
   type QueuedPersona,
 } from "@/lib/persona-rotation";
 import {
-  AskClaudeForTestRoastButton,
+  askClaudeForTestRoast,
+  initClaudeEmailRequestTable,
+} from "./actions";
+import {
   CrewExportLinkButton,
-  InitClaudeEmailRequestButton,
   InitListeningSnapshotButton,
+  MessageActionButton,
 } from "./troubleshooting-buttons";
 
 export const dynamic = "force-dynamic";
@@ -91,8 +95,8 @@ async function loadClaudeEmails(): Promise<
       error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     return {
       ok: false,
-      error: /does not exist/i.test(message)
-        ? "The ClaudeEmailRequest table doesn't exist yet: click Initialize ClaudeEmailRequest table below."
+      error: isMissingTableError(error)
+        ? "The ClaudeEmailRequest table doesn't exist yet: click Initialize ClaudeEmailRequest table above."
         : `Couldn't read the ClaudeEmailRequest table — ${message}. Check DATABASE_URL.`,
     };
   }
@@ -209,8 +213,16 @@ export default async function TroubleshootingPage() {
           it shows up below a few minutes later.
         </p>
         <div className="flex flex-wrap gap-3">
-          <InitClaudeEmailRequestButton />
-          <AskClaudeForTestRoastButton />
+          <MessageActionButton
+            run={initClaudeEmailRequestTable}
+            label="Initialize ClaudeEmailRequest table"
+            pendingLabel="Creating…"
+          />
+          <MessageActionButton
+            run={askClaudeForTestRoast}
+            label="Ask Claude for a test roast"
+            pendingLabel="Asking…"
+          />
         </div>
         {claudeEmails.ok ? (
           claudeEmails.requests.length === 0 ? (

@@ -2,10 +2,8 @@
 
 import { useState, useTransition } from "react";
 import {
-  askClaudeForTestRoast,
   createCrewExportLink,
   initArtistTable,
-  initClaudeEmailRequestTable,
   initCachedSpotifyResponseTable,
   initFridayReminderTable,
   initLateAddNotificationTable,
@@ -22,6 +20,7 @@ import {
   type InitListeningPlayTableResult,
   type InitListeningSnapshotTableResult,
   type InitPlaylistLinkTableResult,
+  type MessageActionResult,
   type ResetArtistCacheResult,
   type ResetSyncStateResult,
 } from "./actions";
@@ -203,19 +202,17 @@ export function InitListeningPlayButton() {
 }
 
 // A button for an action that answers with one line of success or error.
-function MessageActionButton({
+export function MessageActionButton({
   run,
   label,
   pendingLabel,
 }: {
-  run: () => Promise<{ ok: true; message: string } | { ok: false; error: string }>;
+  run: () => Promise<MessageActionResult>;
   label: string;
   pendingLabel: string;
 }) {
   const [pending, startTransition] = useTransition();
-  const [result, setResult] = useState<Awaited<ReturnType<typeof run>> | null>(
-    null,
-  );
+  const [result, setResult] = useState<MessageActionResult | null>(null);
 
   function onClick() {
     setResult(null);
@@ -241,26 +238,6 @@ function MessageActionButton({
         <p className="whitespace-pre-wrap text-xs text-red-300">{result.error}</p>
       ) : null}
     </div>
-  );
-}
-
-export function InitClaudeEmailRequestButton() {
-  return (
-    <MessageActionButton
-      run={initClaudeEmailRequestTable}
-      label="Initialize ClaudeEmailRequest table"
-      pendingLabel="Creating…"
-    />
-  );
-}
-
-export function AskClaudeForTestRoastButton() {
-  return (
-    <MessageActionButton
-      run={askClaudeForTestRoast}
-      label="Ask Claude for a test roast"
-      pendingLabel="Asking…"
-    />
   );
 }
 

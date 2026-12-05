@@ -10,11 +10,7 @@ import {
   type CrewMember,
 } from "@/lib/bompton";
 import { loadBomptonDataFromDb } from "@/lib/bompton-playlist-db";
-import {
-  askClaudeToWrite,
-  claudeEmailsConfigured,
-  fridayReminderInFlight,
-} from "@/lib/claude-email";
+import { askClaudeToWrite, claudeEmailsConfigured } from "@/lib/claude-email";
 import { loadCrew } from "@/lib/crew";
 import { isAuthorizedCron } from "@/lib/cron-auth";
 import {
@@ -22,7 +18,7 @@ import {
   FridayReminderEmailConfigError,
   FridayReminderEmailSendError,
   scheduledPersonaFor,
-  sendFridayReminderEmail,
+  sendAndRecordFridayReminderEmail,
   type FridayReminderEmailInput,
 } from "@/lib/friday-reminder-email";
 import { findLateAdders } from "@/lib/late-add-detection";
@@ -187,17 +183,6 @@ async function handle(request: NextRequest) {
     });
   }
 
-  const askingClaude =
-    claudeEmailsConfigured() && !scheduledPersonaFor(fridayDate);
-  if (askingClaude && (await fridayReminderInFlight(fridayDate))) {
-    return NextResponse.json({
-      ok: true,
-      status: "skipped-claude-writing",
-      weekOf: fridayDate.toISOString(),
-      bomptonYear: CURRENT_BOMPTON_YEAR,
-      message: `Claude is still writing the Friday reminder for ${fridayDate.toISOString().slice(0, 10)}. It goes out when Claude answers, or pre-written if Claude hasn't answered within 30 minutes of being asked (at the next late-add check: the daily cron or a dashboard visit).`,
-    });
-  }
 
   const personaIndex = nextPersonaIndex(
     FRIDAY_REMINDER_PERSONA_KEYS,
@@ -263,8 +248,10 @@ async function handle(request: NextRequest) {
     closedSeasons,
   };
 
+  // If Claude is already writing this week's (a second cron firing, or a
+  // click while it writes), the ask finds that request and answers with it.
   let claudeNote: string | undefined;
-  if (askingClaude) {
+  if (claudeEmailsConfigured() && !scheduledPersonaFor(fridayDate)) {
     const asked = await askClaudeToWrite({
       kind: "friday",
       input,
@@ -293,24 +280,7 @@ async function handle(request: NextRequest) {
   }
 
   try {
-    const result = await sendFridayReminderEmail(input);
-    try {
-      await prisma.fridayReminderNotification.create({
-        data: {
-          bomptonYear: CURRENT_BOMPTON_YEAR,
-          weekOf: fridayDate,
-          personaKey: result.personaKey,
-          recipients: result.recipients,
-          resendId: result.resendId,
-        },
-      });
-    } catch (dbError) {
-      console.error("[friday-reminder.record.failed]", {
-        callerId,
-        resendId: result.resendId,
-        message: dbError instanceof Error ? dbError.message : String(dbError),
-      });
-    }
+    const result = await sendAndRecordFridayReminderEmail(input);
     console.log("[friday-reminder]", {
       callerId,
       weekOf: fridayDate.toISOString(),
@@ -351,25 +321,8 @@ async function handle(request: NextRequest) {
       error instanceof FridayReminderEmailSendError ? error.status : 0;
     const errBody =
       error instanceof FridayReminderEmailSendError ? error.body : "";
-    // Log the failure so we can see why a send refused without logging into
-    // Resend. resendId stays null, so this row doesn't count as "sent" — the
-    // dedupe check ignores it and the next run can retry the same week.
-    try {
-      await prisma.fridayReminderNotification.create({
-        data: {
-          bomptonYear: CURRENT_BOMPTON_YEAR,
-          weekOf: fridayDate,
-          personaKey: "(failed to send)",
-          recipients,
-          errorMessage: `${name}: ${message}`,
-        },
-      });
-    } catch (dbError) {
-      console.error("[friday-reminder.record-failure.failed]", {
-        callerId,
-        message: dbError instanceof Error ? dbError.message : String(dbError),
-      });
-    }
+    // sendAndRecordFridayReminderEmail has logged the failure in the table
+    // with no resendId, so the dedupe ignores it and the week can be retried.
     console.error("[friday-reminder.send.failed]", {
       callerId,
       name,

@@ -51,7 +51,6 @@ type LateAddResponse = {
   thresholdDays: number;
   offenderCount: number;
   emailed: number;
-  claudeWriting: number;
   skippedCooldown: number;
   errors: number;
   outcomes: LateAddOutcome[];
@@ -419,10 +418,10 @@ function LateAddSummary({ result }: { result: LateAddResponse }) {
         {result.offenderCount === 1 ? "" : "s"} &gt;{result.thresholdDays} days
         late · emailed{" "}
         <strong className="text-spotify-green">{result.emailed}</strong> ·
-        {result.claudeWriting > 0 ? (
+        {claudeWriting.length > 0 ? (
           <>
             {" "}
-            Claude writing <strong>{result.claudeWriting}</strong> ·
+            Claude writing <strong>{claudeWriting.length}</strong> ·
           </>
         ) : null}{" "}
         skipped (24h cooldown) <strong>{result.skippedCooldown}</strong> ·
