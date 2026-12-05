@@ -155,17 +155,31 @@ export async function runLateAddNotifications({
     ? `https://open.spotify.com/playlist/${currentSeason.playlist.id}`
     : null;
 
-  // Roasts Claude never answered go out pre-written now, unless their target
-  // has caught up since.
-  if (!dryRun && !preview) {
-    await settleOverdueRequests(
-      new Set(detection.offenders.map((o) => o.member.id)),
-    );
-  }
+  // Emails Claude never answered go out pre-written now, unless they are no
+  // longer due.
+  if (!dryRun && !preview) await settleOverdueRequests();
   const askingClaude = preview || claudeEmailsConfigured();
   // Read even with Claude switched off, so a roast still waiting on Claude
   // isn't sent a second time pre-written.
-  const inFlight = await lateAddRoastsInFlight();
+  let inFlight: Awaited<ReturnType<typeof lateAddRoastsInFlight>>;
+  try {
+    inFlight = await lateAddRoastsInFlight();
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "PrismaError";
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("[late-add-notifications.in-flight.failed]", {
+      callerId,
+      name,
+      message,
+    });
+    return {
+      status: 500,
+      body: {
+        error: name,
+        message: `Failed to read ClaudeEmailRequest for the roasts Claude is still writing, so no roast was sent (one could have gone out twice): ${message}. Check DATABASE_URL.`,
+      },
+    };
+  }
 
   type Outcome = {
     userId: string;

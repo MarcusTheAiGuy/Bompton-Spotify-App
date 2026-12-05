@@ -254,8 +254,10 @@ model ClaudeEmailRequest {
   // "waiting" until settled; then "sent" (Claude's email went out),
   // "fallback" (the pre-written one did), "previewed" (a test, kept here and
   // sent to nobody), "refused" (the task couldn't be asked, so the caller
-  // sent the pre-written one at once), "expired" (a test nobody answered) or
-  // "failed" (Resend refused the email). "sending" while a send is under way.
+  // sent the pre-written one at once), "expired" (no longer due: the target
+  // caught up, the week's reminder went out, or a test nobody answered;
+  // nothing sent) or "failed" (the send failed or was cut off). "sending"
+  // while a send is under way.
   status    String   @default("waiting")
   preview   Boolean  @default(false)
   // The offender, for a late-add roast.

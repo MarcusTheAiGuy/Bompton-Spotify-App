@@ -55,9 +55,10 @@ A one-off pinned to a particular Friday always goes out as written.
 To turn it off, delete `CLAUDE_EMAIL_FIRE_URL` in Vercel and redeploy; every email
 goes out pre-written again.
 
-The link's address is `VERCEL_PROJECT_PRODUCTION_URL`, which Vercel sets itself,
-or else `NEXTAUTH_URL`. It is signed with `NEXTAUTH_SECRET`, so the session needs
-no key of its own.
+The link points at the deployment that asked: the production domain
+(`VERCEL_PROJECT_PRODUCTION_URL`, which Vercel sets itself), a preview's own
+address, or `NEXTAUTH_URL` when run elsewhere. It is signed with `NEXTAUTH_SECRET`,
+so the session needs no key of its own.
 
 ### The task's prompt
 

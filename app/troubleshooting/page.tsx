@@ -207,7 +207,7 @@ export default async function TroubleshootingPage() {
         <h2 className="text-lg font-semibold">Claude-written emails</h2>
         <p className="max-w-3xl text-sm text-spotify-subtext">
           {claudeEmailsConfigured()
-            ? "On. Each late-add roast and Friday reminder is asked of the Claude scheduled task, which writes it in the persona's voice from the latest listening. When the task can't be asked, gives up, or hasn't answered in 30 minutes, the pre-written persona goes out instead."
+            ? "On. Each late-add roast and Friday reminder is asked of the Claude scheduled task, which writes it in the persona's voice from the latest listening. When the task can't be asked or gives up, the pre-written persona goes out at once; when it hasn't answered within 30 minutes, at the next check (the daily cron or a dashboard visit)."
             : "Off: CLAUDE_EMAIL_FIRE_URL and CLAUDE_EMAIL_FIRE_TOKEN aren't set, so every email goes out pre-written. docs/claude-emails.md in the repo says how to set it up."}{" "}
           A test roast is written for whoever is behind and sent to nobody;
           it shows up below a few minutes later.

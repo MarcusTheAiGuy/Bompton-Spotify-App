@@ -466,8 +466,9 @@ function LateAddSummary({ result }: { result: LateAddResponse }) {
               <li key={o.userId}>
                 <strong className="text-spotify-text">{o.userLabel}</strong>:{" "}
                 {o.weeksBehind} Fridays behind · in the voice of{" "}
-                <code>{o.personaKey}</code> · goes out when Claude answers, or
-                pre-written after 30 minutes
+                <code>{o.personaKey}</code> · goes out when Claude answers;
+                if it hasn&apos;t within 30 minutes, pre-written at the next
+                check
               </li>
             ))}
           </ul>

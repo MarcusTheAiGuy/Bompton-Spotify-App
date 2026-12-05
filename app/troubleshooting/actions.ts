@@ -594,13 +594,18 @@ export async function askClaudeForTestRoast(): Promise<MessageActionResult> {
       message: `Asked Claude for a test roast of ${asked.userLabel}. It takes a few minutes; reload this page to see it under "Claude-written emails". Nothing will be sent.`,
     };
   }
-  // Not an earlier offender's missing email: why this test couldn't ask.
-  const failed = outcomes.find((o) => o.status === "config-error");
+  if (outcomes.length > 0) {
+    return {
+      ok: false,
+      error: `Couldn't ask Claude. ${outcomes
+        .map((o) => `${o.userLabel}: ${o.error?.message ?? o.status}`)
+        .join(" · ")}`,
+    };
+  }
   return {
     ok: false,
-    error: failed?.error
-      ? `Couldn't ask Claude: ${failed.error.message}`
-      : typeof body.message === "string"
+    error:
+      typeof body.message === "string"
         ? body.message
         : "Nobody owes a song right now, so there's nobody to roast. Try again once someone is behind.",
   };

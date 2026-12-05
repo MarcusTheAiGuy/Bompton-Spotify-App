@@ -53,6 +53,7 @@ const SEND_CUT_OFF_AFTER_MS = 10 * 60_000;
 // daily cron runs two hours after the Friday one), but not the day after.
 const FRIDAY_FALLBACK_WITHIN_MS = 12 * 60 * 60_000;
 const FIRE_TIMEOUT_MS = 15_000;
+const REFRESH_WITHIN_MS = 5_000;
 // The routine fire endpoint's contract, as the To-Do app's Worker uses it.
 const FIRE_HEADERS = {
   "anthropic-beta": "experimental-cc-routine-2026-04-01",
@@ -104,10 +105,15 @@ export function claudeEmailsConfigured(): boolean {
   return fireConfig() !== null;
 }
 
-// Where the session can reach this app.
+// Where the session can reach this deployment: the production domain in
+// production, a preview's own address on a preview, NEXTAUTH_URL elsewhere.
 function appBaseUrl(): string | null {
-  const production = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
-  if (production) return `https://${production}`;
+  const host = (
+    process.env.VERCEL_ENV === "production"
+      ? process.env.VERCEL_PROJECT_PRODUCTION_URL
+      : process.env.VERCEL_URL
+  )?.trim();
+  if (host) return `https://${host}`;
   const configured = (process.env.NEXTAUTH_URL ?? process.env.AUTH_URL)?.trim();
   return configured ? configured.replace(/\/+$/, "") : null;
 }
@@ -173,15 +179,24 @@ function formatLocal(date: Date): string {
 }
 
 // Saves Spotify's last 50 plays for a member to the play log, so what the
-// email reads is as fresh as Spotify allows. A failure leaves the log as it
-// was.
+// email reads is as fresh as Spotify allows. A failure, or a Spotify that
+// takes longer than REFRESH_WITHIN_MS (a 429 can wait 30 s), leaves the log
+// as it was: these run inside functions that stop at 60 s.
 export async function refreshRecentPlays(userId: string): Promise<void> {
   await quietly(
     "refresh-plays",
-    async () => {
-      const recent = await getRecentlyPlayed(userId);
-      await appendRecentPlays(userId, recent.items ?? []);
-    },
+    () =>
+      Promise.race([
+        getRecentlyPlayed(userId).then((recent) =>
+          appendRecentPlays(userId, recent.items ?? []),
+        ),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error(`Spotify took over ${REFRESH_WITHIN_MS / 1000} s`)),
+            REFRESH_WITHIN_MS,
+          ),
+        ),
+      ]),
     { userId },
   );
 }
@@ -198,11 +213,12 @@ async function recentPlays(userId: string, take: number): Promise<string[]> {
   );
 }
 
-// The newest snapshot of a top list, best first. Spotify's "short" lists
+// The newest snapshot of a top list, best first, if one was taken this week
+// (an older one would be passed off as current). Spotify's "short" lists
 // cover about the last four weeks.
 async function topList(userId: string, kind: string): Promise<string[]> {
   const snapshot = await prisma.listeningSnapshot.findFirst({
-    where: { userId, kind },
+    where: { userId, kind, day: { gte: new Date(Date.now() - 7 * DAY_MS) } },
     orderBy: { day: "desc" },
     select: { data: true },
   });
@@ -448,7 +464,9 @@ export async function askClaudeToWrite(
 }
 
 // Late-add roasts Claude is still writing, by offender: an offender with one
-// is not asked again, and its persona counts as taken.
+// is not asked again, and its persona counts as taken. Throws when it can't
+// tell (other than for a table that doesn't exist yet, which holds nothing),
+// rather than risk a second roast.
 export async function lateAddRoastsInFlight(): Promise<
   Map<string, { personaKey: string; askedAt: Date }>
 > {
@@ -458,10 +476,8 @@ export async function lateAddRoastsInFlight(): Promise<
       select: { userId: true, personaKey: true, createdAt: true },
     })
     .catch((error: unknown) => {
-      if (!isMissingTableError(error)) {
-        console.error("[claude-email.in-flight.failed]", { message: errorText(error) });
-      }
-      return [];
+      if (isMissingTableError(error)) return [];
+      throw error;
     });
   const roasts = new Map<string, { personaKey: string; askedAt: Date }>();
   for (const row of rows) {
@@ -657,14 +673,20 @@ async function claim(id: string): Promise<boolean> {
   return count === 1;
 }
 
+// Everyone behind by the usual rule, the one the daily cron and the
+// dashboard roast by, whatever threshold the calling run used.
+async function offenderIds(): Promise<ReadonlySet<string>> {
+  const [crew, data] = await Promise.all([loadCrew(), loadBomptonDataFromDb()]);
+  return new Set(findLateAdders(data, crew).offenders.map((o) => o.member.id));
+}
+
 // Why a request's email should no longer go out, or null if it should: the
 // roast's target caught up or was roasted some other way since, or this
-// Friday's reminder has gone out already. `offenders`, when the caller has
-// just worked them out, saves reading the playlists again. If the check
-// can't be made, the email goes out.
+// Friday's reminder has gone out already. If the check can't be made, the
+// email goes out.
 async function noLongerDue(
   request: ClaudeEmailRequest,
-  offenders?: ReadonlySet<string>,
+  offenders: () => Promise<ReadonlySet<string>> = offenderIds,
 ): Promise<string | null> {
   const reason = await quietly(
     "still-due",
@@ -681,11 +703,7 @@ async function noLongerDue(
         select: { id: true },
       });
       if (roasted) return "they had been sent a roast since";
-      let behind = offenders;
-      if (!behind) {
-        const [crew, data] = await Promise.all([loadCrew(), loadBomptonDataFromDb()]);
-        behind = new Set(findLateAdders(data, crew).offenders.map((o) => o.member.id));
-      }
+      const behind = await offenders();
       return behind.has(request.userId ?? "") ? null : "they had caught up";
     },
     { id: request.id },
@@ -828,11 +846,8 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
 
 // Sends the pre-written email for every request Claude hasn't answered within
 // ANSWER_WITHIN_MS, unless it is no longer due. Runs at each late-add check
-// (the daily cron and every dashboard visit), after it has worked out who is
-// behind.
-export async function settleOverdueRequests(
-  currentOffenders: ReadonlySet<string>,
-): Promise<void> {
+// (the daily cron and every dashboard visit).
+export async function settleOverdueRequests(): Promise<void> {
   const now = Date.now();
   let overdue: ClaudeEmailRequest[];
   try {
@@ -860,6 +875,9 @@ export async function settleOverdueRequests(
     return;
   }
   const late = `Claude didn't send the email back within ${ANSWER_WITHIN_MS / 60_000} minutes`;
+  // Read the playlists at most once, and only if a roast needs it.
+  let behind: Promise<ReadonlySet<string>> | undefined;
+  const offenders = () => (behind ??= offenderIds());
   for (const request of overdue) {
     if (!(await claim(request.id))) continue;
     const stale = request.preview
@@ -867,7 +885,7 @@ export async function settleOverdueRequests(
       : request.kind === "friday" &&
           Date.now() - request.createdAt.getTime() > FRIDAY_FALLBACK_WITHIN_MS
         ? "the Friday had passed by the next check"
-        : await noLongerDue(request, currentOffenders);
+        : await noLongerDue(request, offenders);
     if (stale) {
       await settle(request.id, {
         status: "expired",
