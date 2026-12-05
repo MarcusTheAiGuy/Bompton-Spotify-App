@@ -106,7 +106,8 @@ This section is for the scheduled task's session.
    - `"text"`: a paragraph; `**double asterisks**` make bold;
    - `{"heading": "text"}`;
    - `{"list": ["text", "text"]}`;
-   - `{"button": "label"}`: the playlist link. Exactly one; the app adds the URL;
+   - `{"button": "label"}`: the playlist link. Exactly one; the app adds the URL.
+     No full stop at the end: the plain-text part prints it as `label: <url>`;
    - `{"footer": "text"}`: the small grey sign-off.
 
    No links and no HTML. The answer is 200 when it was sent, or a 422 listing what
