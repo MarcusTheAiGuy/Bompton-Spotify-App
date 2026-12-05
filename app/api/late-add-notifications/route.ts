@@ -4,6 +4,9 @@ import { isAuthorizedCron } from "@/lib/cron-auth";
 import { runLateAddNotifications } from "@/lib/late-add-notifications";
 
 export const dynamic = "force-dynamic";
+// Each roast reads the offender's latest plays from Spotify and may ask the
+// Claude scheduled task first. Same headroom as the daily cron.
+export const maxDuration = 60;
 
 // POST /api/late-add-notifications
 // Body (optional): { thresholdDays?: number, dryRun?: boolean }

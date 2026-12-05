@@ -275,6 +275,8 @@ model ClaudeEmailRequest {
   // Why the pre-written email went out instead, or why the send failed.
   note      String?
   resendId  String?
+  // When a send began. A row left "sending" long after it was cut off.
+  claimedAt DateTime?
   settledAt DateTime?
 
   @@index([status, createdAt])

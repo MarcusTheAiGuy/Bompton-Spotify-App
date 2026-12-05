@@ -536,6 +536,7 @@ export async function initClaudeEmailRequestTable(): Promise<InitClaudeEmailRequ
         "written" JSONB,
         "note" TEXT,
         "resendId" TEXT,
+        "claimedAt" TIMESTAMP(3),
         "settledAt" TIMESTAMP(3),
         CONSTRAINT "ClaudeEmailRequest_pkey" PRIMARY KEY ("id")
       )

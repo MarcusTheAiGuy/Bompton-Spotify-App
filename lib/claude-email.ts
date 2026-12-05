@@ -2,12 +2,15 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { ClaudeEmailRequest, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { CREW_TIME_ZONE, latestAddBy, type CrewMember } from "@/lib/bompton";
+import { loadBomptonDataFromDb } from "@/lib/bompton-playlist-db";
+import { loadCrew } from "@/lib/crew";
 import { renderBlocks, type Block, type WrittenBody } from "@/lib/email-blocks";
 import {
   renderFridayReminderEmail,
   sendFridayReminderEmail,
   type FridayReminderEmailInput,
 } from "@/lib/friday-reminder-email";
+import { findLateAdders } from "@/lib/late-add-detection";
 import {
   renderLateAddEmail,
   sendLateAddEmail,
@@ -41,6 +44,8 @@ import { displayCrewName } from "@/lib/spotify-user-names";
 // opening the dashboard).
 
 const ANSWER_WITHIN_MS = 30 * 60_000;
+// A send takes seconds; one still "sending" after this was cut off.
+const SEND_CUT_OFF_AFTER_MS = 10 * 60_000;
 // A Friday reminder that missed its answer still goes out the same day (the
 // daily cron runs two hours after the Friday one), but not the day after.
 const FRIDAY_FALLBACK_WITHIN_MS = 12 * 60 * 60_000;
@@ -92,14 +97,33 @@ function appBaseUrl(): string | null {
 
 // The link is signed with the Auth.js secret, like the crew-export link, so
 // only this deployment can make one and the session needs no key of its own.
+const NO_SECRET =
+  "NEXTAUTH_SECRET (or AUTH_SECRET) is not set, so the link handed to Claude can't be signed or checked. Set it in the Vercel project's environment variables and redeploy.";
+
+function linkSecret(): string | undefined {
+  return process.env.NEXTAUTH_SECRET ?? process.env.AUTH_SECRET;
+}
+
 function signature(id: string): string {
-  const secret = process.env.NEXTAUTH_SECRET ?? process.env.AUTH_SECRET;
-  if (!secret) {
-    throw new Error(
-      "NEXTAUTH_SECRET (or AUTH_SECRET) is not set, so the link handed to Claude can't be signed or checked. Set it in the Vercel project's environment variables and redeploy.",
-    );
-  }
+  const secret = linkSecret();
+  if (!secret) throw new Error(NO_SECRET);
   return createHmac("sha256", secret).update(`claude-email:${id}`).digest("hex");
+}
+
+// Requests still on their way: waiting for Claude, or being sent. A send
+// still "sending" after SEND_CUT_OFF_AFTER_MS was cut off, so it no longer
+// holds anything up; settleOverdueRequests marks it failed.
+function inFlight(): Prisma.ClaudeEmailRequestWhereInput {
+  return {
+    preview: false,
+    OR: [
+      { status: "waiting" },
+      {
+        status: "sending",
+        claimedAt: { gte: new Date(Date.now() - SEND_CUT_OFF_AFTER_MS) },
+      },
+    ],
+  };
 }
 
 // Null when the link is good; otherwise what is wrong with it.
@@ -268,6 +292,7 @@ async function fridayFacts(
   return {
     now: formatLocal(new Date()),
     season: input.bomptonYear,
+    crew: crew.map(displayCrewName),
     friday: formatFriday(input.fridayDate),
     weekOfFiftyTwo: input.week,
     owedCountingToday: input.owed,
@@ -317,17 +342,16 @@ export async function askClaudeToWrite(
         "Can't tell this app's public address, so there is no link to hand Claude. Set NEXTAUTH_URL to it (e.g. https://bompton.example.com) in the Vercel project and redeploy.",
     };
   }
+  if (!linkSecret()) return { asked: false, reason: NO_SECRET };
 
-  let request: ClaudeEmailRequest;
+  let request: ClaudeEmailRequest | undefined;
   try {
     const rendered =
       email.kind === "late-add"
         ? renderLateAddEmail(email.input)
         : renderFridayReminderEmail(email.input);
-    const facts =
-      email.kind === "late-add"
-        ? await lateAddFacts(email.input)
-        : await fridayFacts(email.input, email.crew, email.seasonTracks);
+    // Saved before the slow part, so that a second check running at the same
+    // moment (two dashboards opening together) finds it.
     request = await prisma.claudeEmailRequest.create({
       data: {
         kind: email.kind,
@@ -337,18 +361,44 @@ export async function askClaudeToWrite(
         personaKey: rendered.personaKey,
         subject: rendered.subject,
         input: toJson(email.input),
-        facts: toJson(facts),
+        facts: {},
       },
+    });
+    // Of two requests for the same email, the earlier one goes ahead.
+    if (!preview) {
+      const first = await prisma.claudeEmailRequest.findFirst({
+        where: {
+          ...inFlight(),
+          kind: email.kind,
+          ...(email.kind === "late-add"
+            ? { userId: request.userId }
+            : { weekOf: request.weekOf }),
+        },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        select: { id: true },
+      });
+      if (first && first.id !== request.id) {
+        await prisma.claudeEmailRequest.delete({ where: { id: request.id } });
+        return { asked: true, requestId: first.id };
+      }
+    }
+    const facts =
+      email.kind === "late-add"
+        ? await lateAddFacts(email.input)
+        : await fridayFacts(email.input, email.crew, email.seasonTracks);
+    await prisma.claudeEmailRequest.update({
+      where: { id: request.id },
+      data: { facts: toJson(facts) },
     });
   } catch (error) {
     const message = errorText(error);
     console.error("[claude-email.create.failed]", { kind: email.kind, message });
-    return {
-      asked: false,
-      reason: /does not exist/i.test(message)
-        ? MISSING_TABLE
-        : `Couldn't save the request for Claude: ${message}. Check DATABASE_URL.`,
-    };
+    const reason = /does not exist/i.test(message)
+      ? MISSING_TABLE
+      : `Couldn't save the request for Claude: ${message}. Check DATABASE_URL.`;
+    // The caller sends the pre-written email now, so this one must not wait.
+    if (request) await settle(request.id, { status: "refused", note: reason });
+    return { asked: false, reason };
   }
 
   const link = `${baseUrl}/api/claude-email/${request.id}?sig=${signature(request.id)}`;
@@ -412,15 +462,15 @@ export async function askClaudeToWrite(
 export async function lateAddRoastsInFlight(): Promise<
   Map<string, { personaKey: string; askedAt: Date }>
 > {
-  const inFlight = new Map<string, { personaKey: string; askedAt: Date }>();
+  const roasts = new Map<string, { personaKey: string; askedAt: Date }>();
   try {
     const rows = await prisma.claudeEmailRequest.findMany({
-      where: { kind: "late-add", preview: false, status: { in: ["waiting", "sending"] } },
+      where: { ...inFlight(), kind: "late-add" },
       select: { userId: true, personaKey: true, createdAt: true },
     });
     for (const row of rows) {
       if (row.userId) {
-        inFlight.set(row.userId, { personaKey: row.personaKey, askedAt: row.createdAt });
+        roasts.set(row.userId, { personaKey: row.personaKey, askedAt: row.createdAt });
       }
     }
   } catch (error) {
@@ -429,14 +479,14 @@ export async function lateAddRoastsInFlight(): Promise<
       console.error("[claude-email.in-flight.failed]", { message });
     }
   }
-  return inFlight;
+  return roasts;
 }
 
 // Whether Claude is still writing the reminder for this Friday.
 export async function fridayReminderInFlight(weekOf: Date): Promise<boolean> {
   try {
     const row = await prisma.claudeEmailRequest.findFirst({
-      where: { kind: "friday", weekOf, preview: false, status: { in: ["waiting", "sending"] } },
+      where: { ...inFlight(), kind: "friday", weekOf },
       select: { id: true },
     });
     return row !== null;
@@ -610,7 +660,10 @@ export function checkWrittenBody(
     problems.push(`The email needs exactly one {"button": "label"} block (the playlist link); it has ${buttons}.`);
   }
   if (headline !== undefined) text(headline, "`headline`", LIMITS.headline);
-  if (texts.some((t) => /https?:\/\/|www\./i.test(t))) {
+  // A bare domain counts too: mail apps turn it into a link.
+  const link =
+    /https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|co|ca|fm|me|app|dev|ly|gg|tv|uk|us)\b/i;
+  if (texts.some((t) => link.test(t))) {
     problems.push("No links in the text: the button is the only link, and the app adds it.");
   }
   const total = texts.reduce((sum, t) => sum + t.length, 0);
@@ -632,9 +685,46 @@ export function checkWrittenBody(
 async function claim(id: string): Promise<boolean> {
   const { count } = await prisma.claudeEmailRequest.updateMany({
     where: { id, status: "waiting" },
-    data: { status: "sending" },
+    data: { status: "sending", claimedAt: new Date() },
   });
   return count === 1;
+}
+
+// Why a request's email should no longer go out, or null if it should: the
+// roast's target caught up or was roasted some other way since, or this
+// Friday's reminder has gone out already. `offenders`, when the caller has
+// just worked them out, saves reading the playlists again. If the check
+// can't be made, the email goes out.
+async function noLongerDue(
+  request: ClaudeEmailRequest,
+  offenders?: ReadonlySet<string>,
+): Promise<string | null> {
+  try {
+    if (request.kind === "friday") {
+      const sent = await prisma.fridayReminderNotification.findFirst({
+        where: { weekOf: request.weekOf ?? undefined, resendId: { not: null } },
+        select: { id: true },
+      });
+      return sent ? "this Friday's reminder had gone out already" : null;
+    }
+    const roasted = await prisma.lateAddNotification.findFirst({
+      where: { userId: request.userId ?? "", sentAt: { gte: request.createdAt } },
+      select: { id: true },
+    });
+    if (roasted) return "they had been sent a roast since";
+    let behind = offenders;
+    if (!behind) {
+      const [crew, data] = await Promise.all([loadCrew(), loadBomptonDataFromDb()]);
+      behind = new Set(findLateAdders(data, crew).offenders.map((o) => o.member.id));
+    }
+    return behind.has(request.userId ?? "") ? null : "they had caught up";
+  } catch (error) {
+    console.error("[claude-email.still-due.failed]", {
+      id: request.id,
+      message: errorText(error),
+    });
+    return null;
+  }
 }
 
 async function settle(
@@ -757,9 +847,13 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
   if (!request) return notFound(id);
   if (request.status !== "waiting") return settledAlready(request);
 
+  const giveUpText =
+    payload && typeof payload === "object"
+      ? (payload as { giveUp?: unknown }).giveUp
+      : undefined;
   const giveUp =
-    payload && typeof payload === "object" && "giveUp" in payload
-      ? String((payload as { giveUp: unknown }).giveUp).slice(0, 300)
+    typeof giveUpText === "string" && giveUpText.trim()
+      ? giveUpText.trim().slice(0, 300)
       : null;
   let written: WrittenBody | null = null;
   if (giveUp === null) {
@@ -801,6 +895,23 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
     };
   }
 
+  const stale = await noLongerDue(request);
+  if (stale) {
+    await settle(id, {
+      status: "expired",
+      ...(written ? { written: toJson(written) } : {}),
+      note: `Claude answered, but ${stale}, so nothing was sent.`,
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        status: "expired",
+        message: `Not sent: ${stale}. Nothing more to do.`,
+      },
+    };
+  }
+
   const sent = await sendFor(request, written, note);
   return sent.ok
     ? {
@@ -825,18 +936,30 @@ export async function deliverClaudeEmail(id: string, payload: unknown): Promise<
 }
 
 // Sends the pre-written email for every request Claude hasn't answered within
-// ANSWER_WITHIN_MS. Runs at each late-add check (the daily cron and every
-// dashboard visit), after it has worked out who is behind, so a roast whose
-// target has caught up in the meantime is dropped instead.
+// ANSWER_WITHIN_MS, unless it is no longer due. Runs at each late-add check
+// (the daily cron and every dashboard visit), after it has worked out who is
+// behind.
 export async function settleOverdueRequests(
   currentOffenders: ReadonlySet<string>,
 ): Promise<void> {
   let overdue: ClaudeEmailRequest[];
   try {
+    const now = Date.now();
+    await prisma.claudeEmailRequest.updateMany({
+      where: {
+        status: "sending",
+        claimedAt: { lt: new Date(now - SEND_CUT_OFF_AFTER_MS) },
+      },
+      data: {
+        status: "failed",
+        note: "The send was cut off partway (the function was stopped), so it may or may not have gone out: check the Resend log.",
+        settledAt: new Date(now),
+      },
+    });
     overdue = await prisma.claudeEmailRequest.findMany({
       where: {
         status: "waiting",
-        createdAt: { lt: new Date(Date.now() - ANSWER_WITHIN_MS) },
+        createdAt: { lt: new Date(now - ANSWER_WITHIN_MS) },
       },
       orderBy: { createdAt: "asc" },
     });
@@ -850,20 +973,16 @@ export async function settleOverdueRequests(
   const late = `Claude didn't send the email back within ${ANSWER_WITHIN_MS / 60_000} minutes`;
   for (const request of overdue) {
     if (!(await claim(request.id))) continue;
-    if (request.preview) {
-      await settle(request.id, { status: "expired", note: `${late}. It was a test.` });
-    } else if (request.kind === "late-add" && !currentOffenders.has(request.userId ?? "")) {
+    const stale = request.preview
+      ? "it was a test"
+      : request.kind === "friday" &&
+          Date.now() - request.createdAt.getTime() > FRIDAY_FALLBACK_WITHIN_MS
+        ? "the Friday had passed by the next check"
+        : await noLongerDue(request, currentOffenders);
+    if (stale) {
       await settle(request.id, {
         status: "expired",
-        note: `${late}, and they had caught up by the next check, so nothing was sent.`,
-      });
-    } else if (
-      request.kind === "friday" &&
-      Date.now() - request.createdAt.getTime() > FRIDAY_FALLBACK_WITHIN_MS
-    ) {
-      await settle(request.id, {
-        status: "expired",
-        note: `${late}, and the Friday had passed by the next check, so nothing was sent.`,
+        note: `${late}, and ${stale}, so nothing was sent.`,
       });
     } else {
       await sendFor(request, null, `${late}, so the pre-written one went out.`);

@@ -163,8 +163,9 @@ export async function runLateAddNotifications({
     );
   }
   const askingClaude = preview || claudeEmailsConfigured();
-  const inFlight: Awaited<ReturnType<typeof lateAddRoastsInFlight>> =
-    askingClaude ? await lateAddRoastsInFlight() : new Map();
+  // Read even with Claude switched off, so a roast still waiting on Claude
+  // isn't sent a second time pre-written.
+  const inFlight = await lateAddRoastsInFlight();
 
   type Outcome = {
     userId: string;

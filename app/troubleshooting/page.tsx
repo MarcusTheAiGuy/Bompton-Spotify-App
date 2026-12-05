@@ -23,6 +23,8 @@ import {
 } from "./troubleshooting-buttons";
 
 export const dynamic = "force-dynamic";
+// For its server actions: a test roast reads Spotify and asks Claude.
+export const maxDuration = 60;
 
 // /troubleshooting is the catch-all surface for diagnostic and testing
 // affordances on this app.
