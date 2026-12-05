@@ -2,8 +2,10 @@
 
 import { useState, useTransition } from "react";
 import {
+  askClaudeForTestRoast,
   createCrewExportLink,
   initArtistTable,
+  initClaudeEmailRequestTable,
   initCachedSpotifyResponseTable,
   initFridayReminderTable,
   initLateAddNotificationTable,
@@ -197,6 +199,68 @@ export function InitListeningPlayButton() {
         <p className="whitespace-pre-wrap text-xs text-red-300">{result.error}</p>
       ) : null}
     </div>
+  );
+}
+
+// A button for an action that answers with one line of success or error.
+function MessageActionButton({
+  run,
+  label,
+  pendingLabel,
+}: {
+  run: () => Promise<{ ok: true; message: string } | { ok: false; error: string }>;
+  label: string;
+  pendingLabel: string;
+}) {
+  const [pending, startTransition] = useTransition();
+  const [result, setResult] = useState<Awaited<ReturnType<typeof run>> | null>(
+    null,
+  );
+
+  function onClick() {
+    setResult(null);
+    startTransition(async () => {
+      setResult(await run());
+    });
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={pending}
+        className="btn-ghost self-start disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        {pending ? pendingLabel : label}
+      </button>
+      {result && result.ok ? (
+        <p className="text-xs text-spotify-green">{result.message}</p>
+      ) : null}
+      {result && !result.ok ? (
+        <p className="whitespace-pre-wrap text-xs text-red-300">{result.error}</p>
+      ) : null}
+    </div>
+  );
+}
+
+export function InitClaudeEmailRequestButton() {
+  return (
+    <MessageActionButton
+      run={initClaudeEmailRequestTable}
+      label="Initialize ClaudeEmailRequest table"
+      pendingLabel="Creating…"
+    />
+  );
+}
+
+export function AskClaudeForTestRoastButton() {
+  return (
+    <MessageActionButton
+      run={askClaudeForTestRoast}
+      label="Ask Claude for a test roast"
+      pendingLabel="Asking…"
+    />
   );
 }
 

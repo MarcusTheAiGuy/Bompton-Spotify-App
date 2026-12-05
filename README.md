@@ -34,6 +34,7 @@ See `.env.example`. In production, set these in the Vercel dashboard.
 | `DATABASE_URL` | Neon connection string |
 | `ALLOWED_EMAILS` | Comma-separated list of Spotify account emails allowed to sign in |
 | `LASTFM_API_KEY` | Optional. Powers the genre tracker stats card — register a free key at <https://www.last.fm/api/account/create>. Without it, the genre card shows an empty state pointing back here. |
+| `CLAUDE_EMAIL_FIRE_URL` / `CLAUDE_EMAIL_FIRE_TOKEN` | Optional. The API trigger of the Claude scheduled task that writes the reminder emails (`docs/claude-emails.md`). Without them every email goes out pre-written. |
 
 ### Spotify app setup
 Add these redirect URIs in the Spotify dashboard:
@@ -118,6 +119,13 @@ Some personas quote what is true on the day: who owes what, how many roasts
 somebody has had this season, what they've been playing since the Friday
 they missed. Those are read when the email is sent and passed in alongside
 the rest of the input.
+
+**Written by Claude.** With `CLAUDE_EMAIL_FIRE_URL` and
+`CLAUDE_EMAIL_FIRE_TOKEN` set, each email is asked of a Claude scheduled task
+instead, which writes it fresh from the latest listening in the voice of the
+persona whose turn it is. The pre-written persona goes out whenever Claude
+can't be asked or doesn't answer. `docs/claude-emails.md` has how it works,
+the setup, and the instructions the task follows.
 
 To write new personas against what the crew actually listens to, press
 **Create export link** on `/troubleshooting`. It gives a 24-hour link to a
