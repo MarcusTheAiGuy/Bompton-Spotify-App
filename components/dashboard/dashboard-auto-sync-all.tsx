@@ -30,6 +30,7 @@ type LateAddOutcome = {
   weeksBehind: number;
   status:
     | "emailed"
+    | "claude-writing"
     | "skipped-cooldown"
     | "skipped-no-email"
     | "skipped-dry-run"
@@ -40,6 +41,8 @@ type LateAddOutcome = {
   resendId?: string | null;
   subject?: string;
   ccEmails?: string[];
+  personaKey?: string;
+  claudeNote?: string;
 };
 
 type LateAddResponse = {
@@ -392,6 +395,9 @@ function SyncSummary({ result }: { result: SyncResponse }) {
 
 function LateAddSummary({ result }: { result: LateAddResponse }) {
   const emailed = result.outcomes.filter((o) => o.status === "emailed");
+  const claudeWriting = result.outcomes.filter(
+    (o) => o.status === "claude-writing",
+  );
   const cooldown = result.outcomes.filter(
     (o) => o.status === "skipped-cooldown",
   );
@@ -412,6 +418,12 @@ function LateAddSummary({ result }: { result: LateAddResponse }) {
         {result.offenderCount === 1 ? "" : "s"} &gt;{result.thresholdDays} days
         late · emailed{" "}
         <strong className="text-spotify-green">{result.emailed}</strong> ·
+        {claudeWriting.length > 0 ? (
+          <>
+            {" "}
+            Claude writing <strong>{claudeWriting.length}</strong> ·
+          </>
+        ) : null}{" "}
         skipped (24h cooldown) <strong>{result.skippedCooldown}</strong> ·
         errors{" "}
         <strong className={result.errors > 0 ? "text-red-400" : ""}>
@@ -434,6 +446,29 @@ function LateAddSummary({ result }: { result: LateAddResponse }) {
                   ? ` · CC: ${o.ccEmails.join(", ")}`
                   : ""}
                 {o.resendId ? ` · resend id ${o.resendId}` : ""}
+                {o.claudeNote
+                  ? ` · pre-written, since Claude couldn't be asked: ${o.claudeNote}`
+                  : ""}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+
+      {claudeWriting.length > 0 ? (
+        <details className="text-xs text-spotify-subtext">
+          <summary className="cursor-pointer">
+            Claude is writing {claudeWriting.length} roast
+            {claudeWriting.length === 1 ? "" : "s"}
+          </summary>
+          <ul className="mt-1 flex flex-col gap-0.5 pl-4">
+            {claudeWriting.map((o) => (
+              <li key={o.userId}>
+                <strong className="text-spotify-text">{o.userLabel}</strong>:{" "}
+                {o.weeksBehind} Fridays behind · in the voice of{" "}
+                <code>{o.personaKey}</code> · goes out when Claude answers;
+                if it hasn&apos;t within 30 minutes, pre-written at the next
+                check
               </li>
             ))}
           </ul>

@@ -20,6 +20,7 @@ import {
   type InitListeningPlayTableResult,
   type InitListeningSnapshotTableResult,
   type InitPlaylistLinkTableResult,
+  type MessageActionResult,
   type ResetArtistCacheResult,
   type ResetSyncStateResult,
 } from "./actions";
@@ -189,6 +190,46 @@ export function InitListeningPlayButton() {
         className="btn-ghost self-start disabled:cursor-not-allowed disabled:opacity-60"
       >
         {pending ? "Creating…" : "Initialize ListeningPlay table"}
+      </button>
+      {result && result.ok ? (
+        <p className="text-xs text-spotify-green">{result.message}</p>
+      ) : null}
+      {result && !result.ok ? (
+        <p className="whitespace-pre-wrap text-xs text-red-300">{result.error}</p>
+      ) : null}
+    </div>
+  );
+}
+
+// A button for an action that answers with one line of success or error.
+export function MessageActionButton({
+  run,
+  label,
+  pendingLabel,
+}: {
+  run: () => Promise<MessageActionResult>;
+  label: string;
+  pendingLabel: string;
+}) {
+  const [pending, startTransition] = useTransition();
+  const [result, setResult] = useState<MessageActionResult | null>(null);
+
+  function onClick() {
+    setResult(null);
+    startTransition(async () => {
+      setResult(await run());
+    });
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={pending}
+        className="btn-ghost self-start disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        {pending ? pendingLabel : label}
       </button>
       {result && result.ok ? (
         <p className="text-xs text-spotify-green">{result.message}</p>

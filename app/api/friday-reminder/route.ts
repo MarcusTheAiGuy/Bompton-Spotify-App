@@ -10,6 +10,7 @@ import {
   type CrewMember,
 } from "@/lib/bompton";
 import { loadBomptonDataFromDb } from "@/lib/bompton-playlist-db";
+import { askClaudeToWrite, claudeEmailsConfigured } from "@/lib/claude-email";
 import { loadCrew } from "@/lib/crew";
 import { isAuthorizedCron } from "@/lib/cron-auth";
 import {
@@ -17,7 +18,8 @@ import {
   FridayReminderEmailConfigError,
   FridayReminderEmailSendError,
   scheduledPersonaFor,
-  sendFridayReminderEmail,
+  sendAndRecordFridayReminderEmail,
+  type FridayReminderEmailInput,
 } from "@/lib/friday-reminder-email";
 import { findLateAdders } from "@/lib/late-add-detection";
 import {
@@ -28,6 +30,9 @@ import {
 import { displayCrewName } from "@/lib/spotify-user-names";
 
 export const dynamic = "force-dynamic";
+// Asking Claude first reads each member's latest plays from Spotify, one at
+// a time. Same headroom as the daily cron.
+export const maxDuration = 60;
 
 // GET|POST /api/friday-reminder
 // Body (optional, POST only): { dryRun?: boolean }
@@ -46,6 +51,12 @@ export const dynamic = "force-dynamic";
 // Persona rotation: see lib/persona-rotation.ts. Personas that have never
 // been sent go first, then whichever has waited longest. Only successful
 // sends count, so a failed send is retried with the same persona.
+//
+// With the Claude scheduled task set up (lib/claude-email.ts), the week's
+// persona is handed to Claude with the crew's latest listening, and the
+// email goes out when Claude answers. If the task can't be asked, the
+// pre-written persona goes out now, as before. A one-off pinned to this
+// Friday always goes out as written.
 export async function POST(request: NextRequest) {
   return handle(request);
 }
@@ -172,6 +183,7 @@ async function handle(request: NextRequest) {
     });
   }
 
+
   const personaIndex = nextPersonaIndex(
     FRIDAY_REMINDER_PERSONA_KEYS,
     personaHistory,
@@ -225,34 +237,50 @@ async function handle(request: NextRequest) {
     });
   }
 
-  try {
-    const result = await sendFridayReminderEmail({
-      recipients,
-      bomptonYear: CURRENT_BOMPTON_YEAR,
-      playlistUrl,
-      fridayDate,
-      personaIndex,
-      week,
-      owed,
-      closedSeasons,
+  const input: FridayReminderEmailInput = {
+    recipients,
+    bomptonYear: CURRENT_BOMPTON_YEAR,
+    playlistUrl,
+    fridayDate,
+    personaIndex,
+    week,
+    owed,
+    closedSeasons,
+  };
+
+  // If Claude is already writing this week's (a second cron firing, or a
+  // click while it writes), the ask finds that request and answers with it.
+  let claudeNote: string | undefined;
+  if (claudeEmailsConfigured() && !scheduledPersonaFor(fridayDate)) {
+    const asked = await askClaudeToWrite({
+      kind: "friday",
+      input,
+      crew,
+      seasonTracks: currentSeason?.tracks ?? [],
     });
-    try {
-      await prisma.fridayReminderNotification.create({
-        data: {
-          bomptonYear: CURRENT_BOMPTON_YEAR,
-          weekOf: fridayDate,
-          personaKey: result.personaKey,
-          recipients: result.recipients,
-          resendId: result.resendId,
-        },
-      });
-    } catch (dbError) {
-      console.error("[friday-reminder.record.failed]", {
+    if (asked.asked) {
+      console.log("[friday-reminder.claude-writing]", {
         callerId,
-        resendId: result.resendId,
-        message: dbError instanceof Error ? dbError.message : String(dbError),
+        weekOf: fridayDate.toISOString(),
+        requestId: asked.requestId,
+      });
+      return NextResponse.json({
+        ok: true,
+        status: "claude-writing",
+        weekOf: fridayDate.toISOString(),
+        bomptonYear: CURRENT_BOMPTON_YEAR,
+        personaKey: FRIDAY_REMINDER_PERSONA_KEYS[personaIndex],
+        requestId: asked.requestId,
+        message:
+          "Claude has been asked to write this week's reminder; it goes out when Claude answers.",
       });
     }
+    // Couldn't ask: the pre-written persona goes out now, as it always did.
+    claudeNote = asked.reason;
+  }
+
+  try {
+    const result = await sendAndRecordFridayReminderEmail(input);
     console.log("[friday-reminder]", {
       callerId,
       weekOf: fridayDate.toISOString(),
@@ -269,6 +297,7 @@ async function handle(request: NextRequest) {
       subject: result.subject,
       recipients: result.recipients,
       resendId: result.resendId,
+      claudeNote,
     });
   } catch (error) {
     if (error instanceof FridayReminderEmailConfigError) {
@@ -292,25 +321,8 @@ async function handle(request: NextRequest) {
       error instanceof FridayReminderEmailSendError ? error.status : 0;
     const errBody =
       error instanceof FridayReminderEmailSendError ? error.body : "";
-    // Log the failure so we can see why a send refused without logging into
-    // Resend. resendId stays null, so this row doesn't count as "sent" — the
-    // dedupe check ignores it and the next run can retry the same week.
-    try {
-      await prisma.fridayReminderNotification.create({
-        data: {
-          bomptonYear: CURRENT_BOMPTON_YEAR,
-          weekOf: fridayDate,
-          personaKey: "(failed to send)",
-          recipients,
-          errorMessage: `${name}: ${message}`,
-        },
-      });
-    } catch (dbError) {
-      console.error("[friday-reminder.record-failure.failed]", {
-        callerId,
-        message: dbError instanceof Error ? dbError.message : String(dbError),
-      });
-    }
+    // sendAndRecordFridayReminderEmail has logged the failure in the table
+    // with no resendId, so the dedupe ignores it and the week can be retried.
     console.error("[friday-reminder.send.failed]", {
       callerId,
       name,

@@ -20,6 +20,11 @@ export type Block =
   | undefined
   | false;
 
+// A body Claude wrote for one email (lib/claude-email.ts), sent in place of
+// the persona's own under the persona's subject. The headline is the big line
+// at the top of the HTML part; it defaults to the subject.
+export type WrittenBody = { blocks: Block[]; headline?: string };
+
 // How the playlist link reads in each part. Each email has its own wording
 // for when no playlist link is on file.
 export type PlaylistLink = {
@@ -113,6 +118,17 @@ export function count(
 // "Two Fridays", for a count that opens a sentence.
 export function capitalise(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+// "Friday, Nov 13, 2026". Fridays are stored as UTC midnight of their date.
+export function formatFriday(d: Date): string {
+  return d.toLocaleDateString("en-US", {
+    weekday: "long",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
 }
 
 // "1st", "2nd", "13th", "22nd".

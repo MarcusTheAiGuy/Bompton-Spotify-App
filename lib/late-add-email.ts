@@ -2,10 +2,13 @@ import { CREW_TIME_ZONE, type CrewMember } from "@/lib/bompton";
 import {
   capitalise,
   count,
+  formatFriday,
   ordinal,
   renderBlocks,
   type Block,
+  type WrittenBody,
 } from "@/lib/email-blocks";
+import { prisma } from "@/lib/prisma";
 import { displayCrewName } from "@/lib/spotify-user-names";
 
 const RESEND_API = "https://api.resend.com/emails";
@@ -73,14 +76,26 @@ export type RenderedLateAddEmail = {
 };
 
 // The email the chosen persona writes for this input, without sending it.
+// With `body`, the body is one Claude wrote (lib/claude-email.ts), laid out
+// like any block-written persona under the persona's own subject: the
+// rotation works out from subject lines which persona a sent email used.
 export function renderLateAddEmail(
   input: LateAddEmailInput,
+  body?: WrittenBody,
 ): RenderedLateAddEmail {
-  const persona =
+  const chosen =
     PERSONAS[
       ((input.personaIndex % PERSONAS.length) + PERSONAS.length) %
         PERSONAS.length
     ];
+  const persona = body
+    ? written({
+        key: chosen.key,
+        subject: chosen.subject,
+        headline: body.headline ? () => body.headline as string : undefined,
+        body: () => body.blocks,
+      })
+    : chosen;
   return {
     personaKey: persona.key,
     subject: persona.subject(input),
@@ -101,9 +116,11 @@ export type LateAddEmailResult = {
 // Sends one roast email via Resend's /emails endpoint. CCs every other
 // crew member with a known email. Throws LateAddEmailConfigError when
 // RESEND_API_KEY / RESEND_FROM_EMAIL are missing so the caller's
-// error message names exactly what to fix.
+// error message names exactly what to fix. With `body`, the body is the one
+// Claude wrote instead of the persona's own.
 export async function sendLateAddEmail(
   input: LateAddEmailInput,
+  body?: WrittenBody,
 ): Promise<LateAddEmailResult> {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) {
@@ -123,7 +140,7 @@ export async function sendLateAddEmail(
     .map((m) => m.email)
     .filter((e): e is string => typeof e === "string" && e.length > 0);
 
-  const { personaKey, subject, text, html } = renderLateAddEmail(input);
+  const { personaKey, subject, text, html } = renderLateAddEmail(input, body);
 
   const response = await fetch(RESEND_API, {
     method: "POST",
@@ -165,6 +182,64 @@ export async function sendLateAddEmail(
     ccEmails,
     personaKey,
   };
+}
+
+// Sends the roast and records the attempt in LateAddNotification, which the
+// 24h cooldown, the roast count and the rotation all read. A config error is
+// rethrown with no row, since nothing was attempted; any other failure is
+// recorded, then rethrown.
+export async function sendAndRecordLateAddEmail(
+  input: LateAddEmailInput,
+  body?: WrittenBody,
+): Promise<LateAddEmailResult> {
+  const row = {
+    userId: input.offender.id,
+    bomptonYear: input.bomptonYear,
+    weeksBehind: input.weeksBehind,
+    missedFridays: input.missedFridays.map((d) => d.toISOString()),
+  };
+  let result: LateAddEmailResult;
+  try {
+    result = await sendLateAddEmail(input, body);
+  } catch (error) {
+    if (!(error instanceof LateAddEmailConfigError)) {
+      const name = error instanceof Error ? error.name : "UnknownError";
+      const message = error instanceof Error ? error.message : String(error);
+      await prisma.lateAddNotification
+        .create({
+          data: {
+            ...row,
+            ccEmails: [],
+            emailSubject: "(failed to send)",
+            errorMessage: `${name}: ${message}`,
+          },
+        })
+        .catch((dbError: unknown) =>
+          console.error("[late-add-email.record-failure.failed]", {
+            userId: row.userId,
+            message: dbError instanceof Error ? dbError.message : String(dbError),
+          }),
+        );
+    }
+    throw error;
+  }
+  await prisma.lateAddNotification
+    .create({
+      data: {
+        ...row,
+        ccEmails: result.ccEmails,
+        emailSubject: result.subject,
+        resendId: result.resendId,
+      },
+    })
+    .catch((dbError: unknown) =>
+      console.error("[late-add-email.record.failed]", {
+        userId: row.userId,
+        resendId: result.resendId,
+        message: dbError instanceof Error ? dbError.message : String(dbError),
+      }),
+    );
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1938,16 +2013,6 @@ function formatFridayShort(d: Date): string {
     weekday: "long",
     month: "short",
     day: "numeric",
-    timeZone: "UTC",
-  });
-}
-
-function formatFriday(d: Date): string {
-  return d.toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
     timeZone: "UTC",
   });
 }

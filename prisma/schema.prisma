@@ -241,6 +241,51 @@ model FridayReminderNotification {
   @@index([sentAt])
 }
 
+// Reminder emails a Claude scheduled task is asked to write
+// (lib/claude-email.ts, docs/claude-emails.md). One row per email: what it
+// is for, what Claude was given, what came back and how it was settled. The
+// send itself is still recorded in LateAddNotification or
+// FridayReminderNotification, as for any other send.
+model ClaudeEmailRequest {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  // "late-add" or "friday".
+  kind      String
+  // "waiting" until settled; then "sent" (Claude's email went out),
+  // "fallback" (the pre-written one did), "previewed" (a test, kept here and
+  // sent to nobody), "refused" (the task couldn't be asked, so the caller
+  // sent the pre-written one at once), "expired" (no longer due: the target
+  // caught up, the week's reminder went out, or a test nobody answered;
+  // nothing sent) or "failed" (the send failed or was cut off). "sending"
+  // while a send is under way.
+  status    String   @default("waiting")
+  preview   Boolean  @default(false)
+  // The offender, for a late-add roast.
+  userId    String?
+  // The Friday it is for, for a Friday reminder.
+  weekOf    DateTime?
+  personaKey String
+  subject   String
+  // What the pre-written persona is rendered from, so the same email can be
+  // sent later as the fallback.
+  input     Json
+  // What Claude is given to write from. No email addresses.
+  facts     Json
+  sessionUrl String?
+  // What Claude wrote: { blocks, headline? }.
+  written   Json?
+  // Why the pre-written email went out instead, or why the send failed.
+  note      String?
+  resendId  String?
+  // When a send began. A row left "sending" long after it was cut off.
+  claimedAt DateTime?
+  settledAt DateTime?
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@index([weekOf])
+}
+
 // Durable Spotify response cache. Populated whenever the dashboard's
 // /api/dashboard/[kind] route fetches fresh data from Spotify; read
 // on subsequent requests until expiresAt. Lets us honor long TTLs

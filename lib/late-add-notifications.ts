@@ -1,16 +1,28 @@
 import { prisma } from "@/lib/prisma";
-import { CURRENT_BOMPTON_YEAR, type CrewMember } from "@/lib/bompton";
+import {
+  CURRENT_BOMPTON_YEAR,
+  latestAddBy,
+  type CrewMember,
+} from "@/lib/bompton";
 import { loadBomptonDataFromDb } from "@/lib/bompton-playlist-db";
 import type { SpotifyPlaylistTrack } from "@/lib/spotify";
+import {
+  askClaudeToWrite,
+  claudeEmailsConfigured,
+  lateAddRoastsInFlight,
+  refreshRecentPlays,
+  settleOverdueRequests,
+} from "@/lib/claude-email";
 import { loadCrew } from "@/lib/crew";
 import { findLateAdders } from "@/lib/late-add-detection";
 import {
   LATE_ADD_PERSONA_KEYS,
   LateAddEmailConfigError,
   LateAddEmailSendError,
-  sendLateAddEmail,
+  sendAndRecordLateAddEmail,
   type LateAddEmailInput,
 } from "@/lib/late-add-email";
+import { summarizeListening } from "@/lib/listening-history";
 import {
   loadLateAddPersonaHistory,
   nextPersonaIndex,
@@ -30,6 +42,11 @@ import {
 // Bompton add for the current season, then for each offender: checks the
 // 24h LateAddNotification cooldown, sends a Resend email CCing the crew,
 // and records the attempt.
+//
+// With the Claude scheduled task set up (lib/claude-email.ts), the roast is
+// asked of Claude instead and goes out when it answers; if the task can't be
+// asked, the pre-written persona goes out at once, as before. Each run first
+// sends the pre-written roast for any request Claude left unanswered.
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -53,23 +70,7 @@ async function loadOffenderActivity(
   seasonTracks: SpotifyPlaylistTrack[],
   callerId: string,
 ): Promise<OffenderActivity> {
-  // Their latest add that still has a title (a song Spotify has since pulled
-  // comes back blank).
-  let lastAdd: OffenderActivity["lastAdd"] = null;
-  for (const item of seasonTracks) {
-    if (!item.track?.name || item.added_by?.id !== offender.spotifyUserId) {
-      continue;
-    }
-    const addedAt = new Date(item.added_at);
-    if (Number.isNaN(addedAt.getTime())) continue;
-    if (!lastAdd || addedAt > lastAdd.addedAt) {
-      lastAdd = {
-        title: item.track.name,
-        artist: item.track.artists?.[0]?.name ?? "",
-        addedAt,
-      };
-    }
-  }
+  const lastAdd = latestAddBy(offender, seasonTracks);
 
   let roastNumber: OffenderActivity["roastNumber"] = null;
   try {
@@ -91,47 +92,7 @@ async function loadOffenderActivity(
 
   let listening: OffenderActivity["listening"] = null;
   try {
-    const plays = await prisma.listeningPlay.findMany({
-      where: { userId: offender.id, playedAt: { gte: oldestMissedFriday } },
-      select: { trackName: true, trackArtist: true, playedAt: true },
-      orderBy: { playedAt: "asc" },
-    });
-    const last = plays[plays.length - 1];
-    if (last) {
-      const artists = new Map<string, { name: string; plays: number }>();
-      const tracks = new Map<
-        string,
-        { title: string; artist: string; plays: number }
-      >();
-      for (const play of plays) {
-        const artist = artists.get(play.trackArtist) ?? {
-          name: play.trackArtist,
-          plays: 0,
-        };
-        artist.plays += 1;
-        artists.set(play.trackArtist, artist);
-        const trackKey = JSON.stringify([play.trackArtist, play.trackName]);
-        const track = tracks.get(trackKey) ?? {
-          title: play.trackName,
-          artist: play.trackArtist,
-          plays: 0,
-        };
-        track.plays += 1;
-        tracks.set(trackKey, track);
-      }
-      const mostPlayed = <T extends { plays: number }>(all: Iterable<T>): T =>
-        [...all].sort((a, b) => b.plays - a.plays)[0];
-      listening = {
-        plays: plays.length,
-        topArtist: mostPlayed(artists.values()),
-        topTrack: mostPlayed(tracks.values()),
-        lastPlayed: {
-          title: last.trackName,
-          artist: last.trackArtist,
-          at: last.playedAt,
-        },
-      };
-    }
+    listening = await summarizeListening(offender.id, oldestMissedFriday);
   } catch (error) {
     console.error("[late-add-notifications.listening.failed]", {
       callerId,
@@ -147,10 +108,15 @@ async function loadOffenderActivity(
 export async function runLateAddNotifications({
   thresholdDays = 3,
   dryRun = false,
+  preview = false,
   callerId,
 }: {
   thresholdDays?: number;
   dryRun?: boolean;
+  // A test for /troubleshooting: ask Claude to write the first offender's
+  // roast as if it were due, kept there and sent to nobody. No cooldown, and
+  // nothing else is sent.
+  preview?: boolean;
   // For log lines only — "vercel-cron" for the cron, the user id otherwise.
   callerId: string;
 }): Promise<RunLateAddNotificationsResult> {
@@ -189,12 +155,39 @@ export async function runLateAddNotifications({
     ? `https://open.spotify.com/playlist/${currentSeason.playlist.id}`
     : null;
 
+  // Emails Claude never answered go out pre-written now, unless they are no
+  // longer due.
+  if (!dryRun && !preview) await settleOverdueRequests();
+  const askingClaude = preview || claudeEmailsConfigured();
+  // Read even with Claude switched off, so a roast still waiting on Claude
+  // isn't sent a second time pre-written.
+  let inFlight: Awaited<ReturnType<typeof lateAddRoastsInFlight>>;
+  try {
+    inFlight = await lateAddRoastsInFlight();
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "PrismaError";
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("[late-add-notifications.in-flight.failed]", {
+      callerId,
+      name,
+      message,
+    });
+    return {
+      status: 500,
+      body: {
+        error: name,
+        message: `Failed to read ClaudeEmailRequest for the roasts Claude is still writing, so no roast was sent (one could have gone out twice): ${message}. Check DATABASE_URL.`,
+      },
+    };
+  }
+
   type Outcome = {
     userId: string;
     userLabel: string;
     weeksBehind: number;
     status:
       | "emailed"
+      | "claude-writing"
       | "skipped-cooldown"
       | "skipped-no-email"
       | "skipped-dry-run"
@@ -206,6 +199,8 @@ export async function runLateAddNotifications({
     subject?: string;
     ccEmails?: string[];
     personaKey?: string;
+    // Why an email that should have been Claude's went out pre-written.
+    claudeNote?: string;
   };
 
   const outcomes: Outcome[] = [];
@@ -240,6 +235,13 @@ export async function runLateAddNotifications({
       };
     }
   }
+  // A roast Claude is still writing has taken its persona.
+  for (const { personaKey, askedAt } of inFlight.values()) {
+    personaHistory.set(
+      personaKey,
+      Math.max(personaHistory.get(personaKey) ?? 0, askedAt.getTime()),
+    );
+  }
 
   for (const offender of detection.offenders) {
     const userLabel = offender.member.name ?? offender.member.email ?? offender.member.id;
@@ -255,6 +257,18 @@ export async function runLateAddNotifications({
           name: "NoEmailOnFile",
           message: `Crew member ${userLabel} has no email column set in the User table. Sign them out and back in via Spotify so Auth.js writes their email, or update prisma User.email manually.`,
         },
+      });
+      continue;
+    }
+
+    const writing = preview ? undefined : inFlight.get(offender.member.id);
+    if (writing) {
+      outcomes.push({
+        userId: offender.member.id,
+        userLabel,
+        weeksBehind: offender.weeksBehind,
+        status: "claude-writing",
+        personaKey: writing.personaKey,
       });
       continue;
     }
@@ -291,7 +305,7 @@ export async function runLateAddNotifications({
       throw error;
     }
 
-    if (recent) {
+    if (recent && !preview) {
       const cooldownUntilMs = recent.sentAt.getTime() + ONE_DAY_MS;
       outcomes.push({
         userId: offender.member.id,
@@ -323,14 +337,17 @@ export async function runLateAddNotifications({
       continue;
     }
 
+    let claudeNote: string | undefined;
     try {
+      // Spotify's latest plays first, so what the roast quotes is current.
+      await refreshRecentPlays(offender.member.id);
       const activity = await loadOffenderActivity(
         offender.member,
         offender.missedFridays[0],
         currentSeason?.tracks ?? [],
         callerId,
       );
-      const result = await sendLateAddEmail({
+      const input: LateAddEmailInput = {
         offender: offender.member,
         offenderEmail: email,
         crew,
@@ -341,29 +358,33 @@ export async function runLateAddNotifications({
         playlistUrl,
         personaIndex,
         ...activity,
-      });
-      personaHistory.set(personaKey, Date.now());
-      try {
-        await prisma.lateAddNotification.create({
-          data: {
+      };
+      if (askingClaude) {
+        const asked = await askClaudeToWrite(
+          { kind: "late-add", input },
+          { preview },
+        );
+        if (asked.asked || preview) {
+          personaHistory.set(personaKey, Date.now());
+          outcomes.push({
             userId: offender.member.id,
-            bomptonYear: CURRENT_BOMPTON_YEAR,
+            userLabel,
             weeksBehind: offender.weeksBehind,
-            missedFridays: offender.missedFridays.map((d) => d.toISOString()),
-            ccEmails: result.ccEmails,
-            emailSubject: result.subject,
-            resendId: result.resendId,
-          },
-        });
-      } catch (dbError) {
-        console.error("[late-add-notifications.record.failed]", {
-          callerId,
-          userId: offender.member.id,
-          resendId: result.resendId,
-          message:
-            dbError instanceof Error ? dbError.message : String(dbError),
-        });
+            ...(asked.asked
+              ? { status: "claude-writing" as const, personaKey }
+              : {
+                  status: "config-error" as const,
+                  error: { name: "ClaudeNotAsked", message: asked.reason },
+                }),
+          });
+          if (preview) break;
+          continue;
+        }
+        // Couldn't ask: the pre-written roast goes out now, as it always did.
+        claudeNote = asked.reason;
       }
+      const result = await sendAndRecordLateAddEmail(input);
+      personaHistory.set(personaKey, Date.now());
       outcomes.push({
         userId: offender.member.id,
         userLabel,
@@ -373,6 +394,7 @@ export async function runLateAddNotifications({
         subject: result.subject,
         ccEmails: result.ccEmails,
         personaKey: result.personaKey,
+        claudeNote,
       });
     } catch (error) {
       if (error instanceof LateAddEmailConfigError) {
@@ -396,26 +418,6 @@ export async function runLateAddNotifications({
         error instanceof LateAddEmailSendError ? error.status : 0;
       const errBody =
         error instanceof LateAddEmailSendError ? error.body : "";
-      try {
-        await prisma.lateAddNotification.create({
-          data: {
-            userId: offender.member.id,
-            bomptonYear: CURRENT_BOMPTON_YEAR,
-            weeksBehind: offender.weeksBehind,
-            missedFridays: offender.missedFridays.map((d) => d.toISOString()),
-            ccEmails: [],
-            emailSubject: "(failed to send)",
-            errorMessage: `${name}: ${message}`,
-          },
-        });
-      } catch (dbError) {
-        console.error("[late-add-notifications.record-failure.failed]", {
-          callerId,
-          userId: offender.member.id,
-          message:
-            dbError instanceof Error ? dbError.message : String(dbError),
-        });
-      }
       console.error("[late-add-notifications.send.failed]", {
         callerId,
         userId: offender.member.id,
@@ -435,6 +437,9 @@ export async function runLateAddNotifications({
   }
 
   const emailed = outcomes.filter((o) => o.status === "emailed").length;
+  const claudeWriting = outcomes.filter(
+    (o) => o.status === "claude-writing",
+  ).length;
   const skippedCooldown = outcomes.filter(
     (o) => o.status === "skipped-cooldown",
   ).length;
@@ -446,8 +451,10 @@ export async function runLateAddNotifications({
     callerId,
     thresholdDays,
     dryRun,
+    preview,
     offenderCount: detection.offenders.length,
     emailed,
+    claudeWriting,
     skippedCooldown,
     errors,
   });
@@ -461,6 +468,7 @@ export async function runLateAddNotifications({
       dryRun,
       offenderCount: detection.offenders.length,
       emailed,
+      claudeWriting,
       skippedCooldown,
       errors,
       outcomes,

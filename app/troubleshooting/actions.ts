@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { auth } from "@/auth";
 import { createCrewExportPath } from "@/lib/crew-export-link";
+import { runLateAddNotifications } from "@/lib/late-add-notifications";
 import { prisma } from "@/lib/prisma";
 
 // Server actions used by /troubleshooting buttons. Each requires a
@@ -500,6 +501,114 @@ export async function initListeningPlayTable(): Promise<InitListeningPlayTableRe
       error: `DDL failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}. Check DATABASE_URL and that the Prisma connection has CREATE TABLE privileges.`,
     };
   }
+}
+
+// What an action behind a MessageActionButton answers: one line either way.
+export type MessageActionResult =
+  | { ok: true; message: string }
+  | { ok: false; error: string };
+
+// Backs the Claude-written reminder emails (lib/claude-email.ts). One row per
+// email Claude is asked for. Without it the app can't ask, so every email
+// goes out pre-written, as before. Idempotent — safe to click twice.
+export async function initClaudeEmailRequestTable(): Promise<MessageActionResult> {
+  const session = await auth();
+  if (!session?.user) {
+    return {
+      ok: false,
+      error: "Unauthorized: sign in with your Spotify account first.",
+    };
+  }
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS "ClaudeEmailRequest" (
+        "id" TEXT NOT NULL,
+        "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "kind" TEXT NOT NULL,
+        "status" TEXT NOT NULL DEFAULT 'waiting',
+        "preview" BOOLEAN NOT NULL DEFAULT false,
+        "userId" TEXT,
+        "weekOf" TIMESTAMP(3),
+        "personaKey" TEXT NOT NULL,
+        "subject" TEXT NOT NULL,
+        "input" JSONB NOT NULL,
+        "facts" JSONB NOT NULL,
+        "sessionUrl" TEXT,
+        "written" JSONB,
+        "note" TEXT,
+        "resendId" TEXT,
+        "claimedAt" TIMESTAMP(3),
+        "settledAt" TIMESTAMP(3),
+        CONSTRAINT "ClaudeEmailRequest_pkey" PRIMARY KEY ("id")
+      )
+    `);
+    await prisma.$executeRawUnsafe(
+      `CREATE INDEX IF NOT EXISTS "ClaudeEmailRequest_status_createdAt_idx" ON "ClaudeEmailRequest"("status", "createdAt")`,
+    );
+    await prisma.$executeRawUnsafe(
+      `CREATE INDEX IF NOT EXISTS "ClaudeEmailRequest_userId_createdAt_idx" ON "ClaudeEmailRequest"("userId", "createdAt")`,
+    );
+    await prisma.$executeRawUnsafe(
+      `CREATE INDEX IF NOT EXISTS "ClaudeEmailRequest_weekOf_idx" ON "ClaudeEmailRequest"("weekOf")`,
+    );
+    revalidatePath("/troubleshooting");
+    return {
+      ok: true,
+      message:
+        "ClaudeEmailRequest table + indexes are present (created if missing). With CLAUDE_EMAIL_FIRE_URL and CLAUDE_EMAIL_FIRE_TOKEN set, the next late-add roast and Friday reminder are asked of Claude.",
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `DDL failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}. Check DATABASE_URL and that the Prisma connection has CREATE TABLE privileges.`,
+    };
+  }
+}
+
+// Asks the Claude scheduled task to write the roast of whoever is behind (by
+// even a day), as if it were due. What comes back is listed on this page and
+// sent to nobody, so the set-up can be checked without emailing the crew.
+export async function askClaudeForTestRoast(): Promise<MessageActionResult> {
+  const session = await auth();
+  if (!session?.user?.id) {
+    return {
+      ok: false,
+      error: "Unauthorized: sign in with your Spotify account first.",
+    };
+  }
+  const { body } = await runLateAddNotifications({
+    thresholdDays: 0,
+    preview: true,
+    callerId: session.user.id,
+  });
+  const outcomes = (body.outcomes ?? []) as {
+    userLabel: string;
+    status: string;
+    error?: { message: string };
+  }[];
+  const asked = outcomes.find((o) => o.status === "claude-writing");
+  if (asked) {
+    revalidatePath("/troubleshooting");
+    return {
+      ok: true,
+      message: `Asked Claude for a test roast of ${asked.userLabel}. It takes a few minutes; reload this page to see it under "Claude-written emails". Nothing will be sent.`,
+    };
+  }
+  if (outcomes.length > 0) {
+    return {
+      ok: false,
+      error: `Couldn't ask Claude. ${outcomes
+        .map((o) => `${o.userLabel}: ${o.error?.message ?? o.status}`)
+        .join(" · ")}`,
+    };
+  }
+  return {
+    ok: false,
+    error:
+      typeof body.message === "string"
+        ? body.message
+        : "Nobody owes a song right now, so there's nobody to roast. Try again once someone is behind.",
+  };
 }
 
 export type CreateCrewExportLinkResult =

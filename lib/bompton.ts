@@ -138,6 +138,30 @@ export type ContributorCount = {
   outsidersCount?: number;
 };
 
+// A member's latest add in these tracks that still has a title (a song
+// Spotify has since pulled comes back blank). Null if they have none.
+export function latestAddBy(
+  member: CrewMember,
+  tracks: SpotifyPlaylistTrack[],
+): { title: string; artist: string; addedAt: Date } | null {
+  let latest: { title: string; artist: string; addedAt: Date } | null = null;
+  for (const item of tracks) {
+    if (!item.track?.name || item.added_by?.id !== member.spotifyUserId) {
+      continue;
+    }
+    const addedAt = new Date(item.added_at);
+    if (Number.isNaN(addedAt.getTime())) continue;
+    if (!latest || addedAt > latest.addedAt) {
+      latest = {
+        title: item.track.name,
+        artist: item.track.artists?.[0]?.name ?? "",
+        addedAt,
+      };
+    }
+  }
+  return latest;
+}
+
 export function tallyContributors(
   tracks: SpotifyPlaylistTrack[],
   crew: CrewMember[],
