@@ -5,6 +5,7 @@ import {
   ordinal,
   renderBlocks,
   type Block,
+  type WrittenBody,
 } from "@/lib/email-blocks";
 import { displayCrewName } from "@/lib/spotify-user-names";
 
@@ -72,20 +73,44 @@ export type RenderedLateAddEmail = {
   html: string;
 };
 
+function personaFor(input: Pick<LateAddEmailInput, "personaIndex">): Persona {
+  return PERSONAS[
+    ((input.personaIndex % PERSONAS.length) + PERSONAS.length) %
+      PERSONAS.length
+  ];
+}
+
 // The email the chosen persona writes for this input, without sending it.
 export function renderLateAddEmail(
   input: LateAddEmailInput,
 ): RenderedLateAddEmail {
-  const persona =
-    PERSONAS[
-      ((input.personaIndex % PERSONAS.length) + PERSONAS.length) %
-        PERSONAS.length
-    ];
+  const persona = personaFor(input);
   return {
     personaKey: persona.key,
     subject: persona.subject(input),
     text: persona.text(input),
     html: persona.html(input),
+  };
+}
+
+// The chosen persona's subject over a body Claude wrote, laid out like every
+// other roast. The subject stays the persona's because the rotation works out
+// from subject lines which persona a sent email used.
+export function renderWrittenLateAddEmail(
+  input: LateAddEmailInput,
+  written: WrittenBody,
+): RenderedLateAddEmail {
+  const persona = personaFor(input);
+  const subject = persona.subject(input);
+  const body = renderBlocks(written.blocks, {
+    text: (label) => renderPlaylistLineText(input, label),
+    html: (label) => renderPlaylistButton(input, label),
+  });
+  return {
+    personaKey: persona.key,
+    subject,
+    text: body.text,
+    html: wrapHtml(escapeHtml(written.headline ?? subject), body.html),
   };
 }
 
@@ -101,9 +126,11 @@ export type LateAddEmailResult = {
 // Sends one roast email via Resend's /emails endpoint. CCs every other
 // crew member with a known email. Throws LateAddEmailConfigError when
 // RESEND_API_KEY / RESEND_FROM_EMAIL are missing so the caller's
-// error message names exactly what to fix.
+// error message names exactly what to fix. With `written`, the body is the
+// one Claude wrote instead of the persona's own.
 export async function sendLateAddEmail(
   input: LateAddEmailInput,
+  written?: WrittenBody,
 ): Promise<LateAddEmailResult> {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) {
@@ -123,7 +150,9 @@ export async function sendLateAddEmail(
     .map((m) => m.email)
     .filter((e): e is string => typeof e === "string" && e.length > 0);
 
-  const { personaKey, subject, text, html } = renderLateAddEmail(input);
+  const { personaKey, subject, text, html } = written
+    ? renderWrittenLateAddEmail(input, written)
+    : renderLateAddEmail(input);
 
   const response = await fetch(RESEND_API, {
     method: "POST",

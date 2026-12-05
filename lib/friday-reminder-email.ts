@@ -1,4 +1,10 @@
-import { count, ordinal, renderBlocks, type Block } from "@/lib/email-blocks";
+import {
+  count,
+  ordinal,
+  renderBlocks,
+  type Block,
+  type WrittenBody,
+} from "@/lib/email-blocks";
 
 const RESEND_API = "https://api.resend.com/emails";
 
@@ -48,22 +54,49 @@ export type RenderedFridayReminderEmail = {
   html: string;
 };
 
-// The email this Friday's persona writes for this input, without sending it.
 // A scheduled one-off pinned to this exact Friday wins over the rotation.
-export function renderFridayReminderEmail(
-  input: FridayReminderEmailInput,
-): RenderedFridayReminderEmail {
-  const persona =
+function personaFor(
+  input: Pick<FridayReminderEmailInput, "fridayDate" | "personaIndex">,
+): Persona {
+  return (
     scheduledPersonaFor(input.fridayDate) ??
     PERSONAS[
       ((input.personaIndex % PERSONAS.length) + PERSONAS.length) %
         PERSONAS.length
-    ];
+    ]
+  );
+}
+
+// The email this Friday's persona writes for this input, without sending it.
+export function renderFridayReminderEmail(
+  input: FridayReminderEmailInput,
+): RenderedFridayReminderEmail {
+  const persona = personaFor(input);
   return {
     personaKey: persona.key,
     subject: persona.subject(input),
     text: persona.text(input),
     html: persona.html(input),
+  };
+}
+
+// This Friday's persona's subject over a body Claude wrote, laid out like
+// every other Friday reminder.
+export function renderWrittenFridayEmail(
+  input: FridayReminderEmailInput,
+  written: WrittenBody,
+): RenderedFridayReminderEmail {
+  const persona = personaFor(input);
+  const subject = persona.subject(input);
+  const body = renderBlocks(written.blocks, {
+    text: (label) => renderPlaylistLineText(input, label),
+    html: (label) => renderPlaylistButton(input, label),
+  });
+  return {
+    personaKey: persona.key,
+    subject,
+    text: body.text,
+    html: wrapHtml(escapeHtml(written.headline ?? subject), body.html),
   };
 }
 
@@ -80,9 +113,11 @@ export type FridayReminderEmailResult = {
 // whole crew (everyone on the To: line), not a targeted per-offender send.
 // Throws FridayReminderEmailConfigError when RESEND_API_KEY /
 // RESEND_FROM_EMAIL are missing so the caller's error message names
-// exactly what to fix.
+// exactly what to fix. With `written`, the body is the one Claude wrote
+// instead of the persona's own.
 export async function sendFridayReminderEmail(
   input: FridayReminderEmailInput,
+  written?: WrittenBody,
 ): Promise<FridayReminderEmailResult> {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) {
@@ -106,7 +141,9 @@ export async function sendFridayReminderEmail(
     );
   }
 
-  const { personaKey, subject, text, html } = renderFridayReminderEmail(input);
+  const { personaKey, subject, text, html } = written
+    ? renderWrittenFridayEmail(input, written)
+    : renderFridayReminderEmail(input);
 
   const response = await fetch(RESEND_API, {
     method: "POST",

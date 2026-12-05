@@ -11,6 +11,59 @@ function isMissingTableError(error: unknown): boolean {
   return /does not exist/i.test(message);
 }
 
+export type ListeningSummary = {
+  plays: number;
+  topArtist: { name: string; plays: number };
+  topTrack: { title: string; artist: string; plays: number };
+  lastPlayed: { title: string; artist: string; at: Date };
+};
+
+// What the app has logged someone playing since `since`: how many plays,
+// their most-played artist and track, and the last thing they played. Null
+// when it has logged nothing. The log only ever holds part of what someone
+// played, so every count here is "at least".
+export async function summarizeListening(
+  userId: string,
+  since: Date,
+): Promise<ListeningSummary | null> {
+  const plays = await prisma.listeningPlay.findMany({
+    where: { userId, playedAt: { gte: since } },
+    select: { trackName: true, trackArtist: true, playedAt: true },
+    orderBy: { playedAt: "asc" },
+  });
+  const last = plays[plays.length - 1];
+  if (!last) return null;
+  const artists = new Map<string, { name: string; plays: number }>();
+  const tracks = new Map<
+    string,
+    { title: string; artist: string; plays: number }
+  >();
+  for (const play of plays) {
+    const artist = artists.get(play.trackArtist) ?? {
+      name: play.trackArtist,
+      plays: 0,
+    };
+    artist.plays += 1;
+    artists.set(play.trackArtist, artist);
+    const trackKey = JSON.stringify([play.trackArtist, play.trackName]);
+    const track = tracks.get(trackKey) ?? {
+      title: play.trackName,
+      artist: play.trackArtist,
+      plays: 0,
+    };
+    track.plays += 1;
+    tracks.set(trackKey, track);
+  }
+  const mostPlayed = <T extends { plays: number }>(all: Iterable<T>): T =>
+    [...all].sort((a, b) => b.plays - a.plays)[0];
+  return {
+    plays: plays.length,
+    topArtist: mostPlayed(artists.values()),
+    topTrack: mostPlayed(tracks.values()),
+    lastPlayed: { title: last.trackName, artist: last.trackArtist, at: last.playedAt },
+  };
+}
+
 export async function appendRecentPlays(
   userId: string,
   items: SpotifyRecentlyPlayedItem[],

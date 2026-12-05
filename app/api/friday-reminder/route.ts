@@ -10,6 +10,11 @@ import {
   type CrewMember,
 } from "@/lib/bompton";
 import { loadBomptonDataFromDb } from "@/lib/bompton-playlist-db";
+import {
+  askClaudeToWrite,
+  claudeEmailsConfigured,
+  fridayReminderInFlight,
+} from "@/lib/claude-email";
 import { loadCrew } from "@/lib/crew";
 import { isAuthorizedCron } from "@/lib/cron-auth";
 import {
@@ -18,6 +23,7 @@ import {
   FridayReminderEmailSendError,
   scheduledPersonaFor,
   sendFridayReminderEmail,
+  type FridayReminderEmailInput,
 } from "@/lib/friday-reminder-email";
 import { findLateAdders } from "@/lib/late-add-detection";
 import {
@@ -28,6 +34,9 @@ import {
 import { displayCrewName } from "@/lib/spotify-user-names";
 
 export const dynamic = "force-dynamic";
+// Asking Claude first reads each member's latest plays from Spotify, one at
+// a time. Same headroom as the daily cron.
+export const maxDuration = 60;
 
 // GET|POST /api/friday-reminder
 // Body (optional, POST only): { dryRun?: boolean }
@@ -46,6 +55,12 @@ export const dynamic = "force-dynamic";
 // Persona rotation: see lib/persona-rotation.ts. Personas that have never
 // been sent go first, then whichever has waited longest. Only successful
 // sends count, so a failed send is retried with the same persona.
+//
+// With the Claude scheduled task set up (lib/claude-email.ts), the week's
+// persona is handed to Claude with the crew's latest listening, and the
+// email goes out when Claude answers. If the task can't be asked, the
+// pre-written persona goes out now, as before. A one-off pinned to this
+// Friday always goes out as written.
 export async function POST(request: NextRequest) {
   return handle(request);
 }
@@ -172,6 +187,18 @@ async function handle(request: NextRequest) {
     });
   }
 
+  const askingClaude =
+    claudeEmailsConfigured() && !scheduledPersonaFor(fridayDate);
+  if (askingClaude && (await fridayReminderInFlight(fridayDate))) {
+    return NextResponse.json({
+      ok: true,
+      status: "skipped-claude-writing",
+      weekOf: fridayDate.toISOString(),
+      bomptonYear: CURRENT_BOMPTON_YEAR,
+      message: `Claude is still writing the Friday reminder for ${fridayDate.toISOString().slice(0, 10)}. It goes out when Claude answers, or pre-written if Claude hasn't answered within 30 minutes of being asked (at the next late-add check: the daily cron or a dashboard visit).`,
+    });
+  }
+
   const personaIndex = nextPersonaIndex(
     FRIDAY_REMINDER_PERSONA_KEYS,
     personaHistory,
@@ -225,17 +252,48 @@ async function handle(request: NextRequest) {
     });
   }
 
-  try {
-    const result = await sendFridayReminderEmail({
-      recipients,
-      bomptonYear: CURRENT_BOMPTON_YEAR,
-      playlistUrl,
-      fridayDate,
-      personaIndex,
-      week,
-      owed,
-      closedSeasons,
+  const input: FridayReminderEmailInput = {
+    recipients,
+    bomptonYear: CURRENT_BOMPTON_YEAR,
+    playlistUrl,
+    fridayDate,
+    personaIndex,
+    week,
+    owed,
+    closedSeasons,
+  };
+
+  let claudeNote: string | undefined;
+  if (askingClaude) {
+    const asked = await askClaudeToWrite({
+      kind: "friday",
+      input,
+      crew,
+      seasonTracks: currentSeason?.tracks ?? [],
     });
+    if (asked.asked) {
+      console.log("[friday-reminder.claude-writing]", {
+        callerId,
+        weekOf: fridayDate.toISOString(),
+        requestId: asked.requestId,
+      });
+      return NextResponse.json({
+        ok: true,
+        status: "claude-writing",
+        weekOf: fridayDate.toISOString(),
+        bomptonYear: CURRENT_BOMPTON_YEAR,
+        personaKey: FRIDAY_REMINDER_PERSONA_KEYS[personaIndex],
+        requestId: asked.requestId,
+        message:
+          "Claude has been asked to write this week's reminder; it goes out when Claude answers.",
+      });
+    }
+    // Couldn't ask: the pre-written persona goes out now, as it always did.
+    claudeNote = asked.reason;
+  }
+
+  try {
+    const result = await sendFridayReminderEmail(input);
     try {
       await prisma.fridayReminderNotification.create({
         data: {
@@ -269,6 +327,7 @@ async function handle(request: NextRequest) {
       subject: result.subject,
       recipients: result.recipients,
       resendId: result.resendId,
+      claudeNote,
     });
   } catch (error) {
     if (error instanceof FridayReminderEmailConfigError) {
