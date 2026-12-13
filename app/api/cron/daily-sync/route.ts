@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { CURRENT_BOMPTON_YEAR, matchesBomptonYear } from "@/lib/bompton";
 import { isAuthorizedCron } from "@/lib/cron-auth";
+import { prisma } from "@/lib/prisma";
 import { syncAllPlaylists } from "@/lib/sync-all-playlists";
 import { runLateAddNotifications } from "@/lib/late-add-notifications";
 import { captureAllListeningArchives } from "@/lib/listening-archive";
@@ -16,14 +18,19 @@ export const maxDuration = 60;
 // and does not observe DST, so the local hour drifts by 1 twice a year).
 //
 // Job:
-//   1. Sync every UserPlaylistLink whose Playlist.lastSyncAt is older
-//      than ~14 hours (via lib/sync-all-playlists). The 14h staleness
-//      window means a dashboard visit earlier in the same day (after
-//      midnight Atlantic) is enough to skip the cron's sync work.
+//   1. Sync every UserPlaylistLink (via lib/sync-all-playlists), however
+//      recently it was last synced, so step 2 never judges anyone on what
+//      a dashboard visit stored hours earlier. A playlist that hasn't
+//      changed on Spotify stays cheap: lib/playlist-sync compares
+//      snapshot ids and skips the track fetch and rewrite, leaving two
+//      Spotify calls per link (/me and the playlist's metadata).
 //   2. Run the late-add notification check (via lib/late-add-notifications),
 //      which fires roast emails to anyone >3 days late on a Bompton add.
 //      It already enforces a per-user 24h cooldown, so duplicate cron
-//      firings won't double-send.
+//      firings won't double-send. Skipped unless step 1 synced the current
+//      season's playlist during this run (see staleSeasonProblem below) —
+//      a sync that failed must not get someone roasted, in front of the
+//      crew, for a song they did add.
 //   3. Capture every linked account's listening data via
 //      captureAllListeningArchives — recently-played into ListeningPlay and
 //      a daily snapshot into ListeningSnapshot. Runs for everyone regardless
@@ -47,7 +54,6 @@ export const maxDuration = 60;
 // direct cron invocation and strips any client-supplied copy at the edge)
 // or `Authorization: Bearer $CRON_SECRET` (only useful if CRON_SECRET is
 // set, e.g. for curl-based testing).
-const FOURTEEN_HOURS_MS = 14 * 60 * 60_000;
 
 export async function POST(request: NextRequest) {
   return handle(request);
@@ -71,13 +77,16 @@ async function handle(request: NextRequest) {
     );
   }
 
-  // Step 1: crew-wide playlist sync.
+  // Step 2 only trusts playlist data synced at or after this moment.
+  const runStartedAt = new Date();
+
+  // Step 1: crew-wide playlist sync. staleMs 0 = attempt every link.
   let syncStatus = 0;
   let syncBody: unknown = null;
   try {
     const r = await syncAllPlaylists({
       force: false,
-      staleMs: FOURTEEN_HOURS_MS,
+      staleMs: 0,
       callerId: "vercel-cron",
     });
     syncStatus = r.status;
@@ -95,17 +104,29 @@ async function handle(request: NextRequest) {
     );
   }
 
-  // Step 2: late-add roast emails.
+  // Step 2: late-add roast emails — only if step 1 just synced the current
+  // season's playlist. notifySkipped is null when they ran, otherwise why
+  // they didn't.
   let notifyStatus = 0;
   let notifyBody: unknown = null;
-  try {
-    const r = await runLateAddNotifications({
-      thresholdDays: 3,
-      dryRun: false,
-      callerId: "vercel-cron",
+  const notifySkipped = await staleSeasonProblem(runStartedAt);
+  if (notifySkipped) {
+    console.warn("[cron.daily-sync.notify.skipped]", {
+      reason: notifySkipped,
+      runStartedAt: runStartedAt.toISOString(),
+      syncStatus,
     });
-    notifyStatus = r.status;
-    notifyBody = r.body;
+  }
+  try {
+    if (!notifySkipped) {
+      const r = await runLateAddNotifications({
+        thresholdDays: 3,
+        dryRun: false,
+        callerId: "vercel-cron",
+      });
+      notifyStatus = r.status;
+      notifyBody = r.body;
+    }
   } catch (error) {
     const name = error instanceof Error ? error.name : "NotifyError";
     const message = error instanceof Error ? error.message : String(error);
@@ -163,6 +184,7 @@ async function handle(request: NextRequest) {
         syncBody,
         notifyStatus,
         notifyBody,
+        notifySkipped,
       },
       { status: 500 },
     );
@@ -173,6 +195,7 @@ async function handle(request: NextRequest) {
     ok,
     syncStatus,
     notifyStatus,
+    notifySkipped,
     archiveStatus,
   });
 
@@ -183,9 +206,58 @@ async function handle(request: NextRequest) {
       syncBody,
       notifyStatus,
       notifyBody,
+      notifySkipped,
       archiveStatus,
       archiveBody,
     },
     { status: ok ? 200 : 500 },
   );
+}
+
+// Null when the roast emails may go out; otherwise the reason they must
+// wait for a later run.
+//
+// The roasts are worked out from the stored copy of the current season's
+// playlist, so they are only fair if that copy is current. The signal is
+// Playlist.lastSyncAt: it is written only by a sync that either found
+// Spotify's snapshot id unchanged or replaced the stored tracks, so
+// "lastSyncAt is not older than this run" means "the stored tracks match
+// Spotify as of this run". Step 1's own summary can't answer the question:
+// it counts an error for every link that failed, including a
+// collaborator's link to a playlist that its owner's link then synced
+// fine.
+//
+// loadBomptonDataFromDb finds the season's playlist by name, so every
+// stored playlist the name matches has to be fresh, whichever one it picks.
+async function staleSeasonProblem(runStartedAt: Date): Promise<string | null> {
+  let playlists: { id: string; name: string; lastSyncAt: Date | null }[];
+  try {
+    playlists = await prisma.playlist.findMany({
+      select: { id: true, name: true, lastSyncAt: true },
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "PrismaError";
+    const message = error instanceof Error ? error.message : String(error);
+    return `Couldn't read the Playlist table to confirm that step 1 synced the Bompton ${CURRENT_BOMPTON_YEAR} playlist (${name}: ${message}). Check DATABASE_URL.`;
+  }
+
+  const season = playlists.filter((p) =>
+    matchesBomptonYear(p.name, CURRENT_BOMPTON_YEAR),
+  );
+  if (season.length === 0) {
+    return `No stored playlist is named for Bompton ${CURRENT_BOMPTON_YEAR} (its name needs "Bompton" and the season's years), so there is nothing to check late adds against. Its owner needs to import it from their dashboard ("Import to dashboard"), or rename it back on Spotify if it was renamed.`;
+  }
+
+  const stale = season.filter(
+    (p) => !p.lastSyncAt || p.lastSyncAt.getTime() < runStartedAt.getTime(),
+  );
+  if (stale.length === 0) return null;
+
+  const described = stale
+    .map(
+      (p) =>
+        `"${p.name}" (playlist id ${p.id}, last synced ${p.lastSyncAt ? p.lastSyncAt.toISOString() : "never"})`,
+    )
+    .join(", ");
+  return `Step 1 did not sync ${described} during this run (started ${runStartedAt.toISOString()}), so the stored tracks may be missing recent adds. Find that playlist id in syncBody.outcomes for the error on each of its links — most often the playlist owner's Spotify sign-in has lapsed and they need to sign out and sign in again. If it isn't listed there, nobody has it imported on their dashboard.`;
 }
