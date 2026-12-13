@@ -56,9 +56,10 @@ const REQUIRED_VARS: Spec[] = [
   },
 ];
 
+// Length only. The table this feeds is rendered on the signed-out home
+// page, so it never shows any characters of a value.
 function previewValue(value: string): string {
-  if (value.length <= 8) return `${value.length} chars`;
-  return `${value.slice(0, 4)}…${value.slice(-4)} (${value.length} chars)`;
+  return `${value.length} chars`;
 }
 
 export function checkRequiredEnv(): EnvVarStatus[] {
